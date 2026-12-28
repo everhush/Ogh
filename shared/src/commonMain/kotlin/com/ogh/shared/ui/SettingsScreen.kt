@@ -193,7 +193,7 @@ fun SettingsScreen(
                         }
                     }
                     Text(
-                        text = "Recordings stay on this device and are never uploaded.",
+                        text = "Ogh never uploads recordings; custom folders depend on the selected provider.",
                         style = MaterialTheme.typography.bodySmall,
                         color = OghColors.OnSurfaceMuted,
                     )

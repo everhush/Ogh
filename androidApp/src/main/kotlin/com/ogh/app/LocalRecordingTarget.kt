@@ -30,6 +30,7 @@ import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
 import java.io.FileDescriptor
+import java.io.FileNotFoundException
 import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -235,7 +236,7 @@ internal object PendingPublicationJsonCodec {
                 val mediaStoreUri = obj.nullableString("mediaStoreUri")
                 val safUri = obj.nullableString("safUri")
                 if (stagingFile != null && !fileExists(stagingFile)) continue
-                if (mediaStoreUri == null && (safUri == null || stagingFile == null)) continue
+                if (mediaStoreUri == null && safUri == null) continue
                 add(
                     LocalRecordingHandle(
                         descriptor = null,
@@ -326,6 +327,10 @@ internal class PendingPublicationQueue(
         pending.mapNotNull { it.stagingFile?.absolutePath }.toSet()
     }
 
+    fun pendingStagedSafUris(): Set<String> = synchronized(lock) {
+        pending.mapNotNull { if (it.stagingFile != null) it.safUri else null }.toSet()
+    }
+
     fun snapshotPending(): List<LocalRecordingHandle> = synchronized(lock) { pending.toList() }
 
     private fun sameTarget(a: LocalRecordingHandle, b: LocalRecordingHandle): Boolean =
@@ -333,15 +338,87 @@ internal class PendingPublicationQueue(
             (a.safUri != null && a.safUri == b.safUri)
 }
 
+/**
+ * Process-wide coordinator for [PendingPublicationQueue], in-flight staging files,
+ * and orphan sweeps so concurrent service restarts/rebinds cannot race finalization.
+ */
+internal object LocalRecordingCoordinator {
+    private val stagingLock = Any()
+    private val inFlightStagingPaths = mutableSetOf<String>()
+
+    @Volatile
+    private var sharedQueue: PendingPublicationQueue? = null
+
+    fun pendingQueue(context: Context): PendingPublicationQueue =
+        sharedQueue ?: synchronized(this) {
+            sharedQueue ?: PendingPublicationQueue(
+                SharedPrefsPendingPublicationStore(context.applicationContext),
+            ).also { sharedQueue = it }
+        }
+
+    fun createProtectedStagingFile(create: () -> File): File = synchronized(stagingLock) {
+        create().also { inFlightStagingPaths.add(it.absolutePath) }
+    }
+
+    fun unprotectStagingPath(path: String?) {
+        if (path == null) return
+        synchronized(stagingLock) { inFlightStagingPaths.remove(path) }
+    }
+
+    fun recordFailureAndUnprotect(context: Context, handle: LocalRecordingHandle, result: FinalizeResult) {
+        try {
+            pendingQueue(context).recordIfFailed(result)
+        } finally {
+            unprotectStagingPath(handle.stagingFile?.absolutePath)
+        }
+    }
+
+    fun finalizeAndRecordFailure(context: Context, handle: LocalRecordingHandle): FinalizeResult {
+        return try {
+            val result = LocalRecordingStorage.finalizeRecordingHandle(context, handle)
+            pendingQueue(context).recordIfFailed(result)
+            result
+        } finally {
+            unprotectStagingPath(handle.stagingFile?.absolutePath)
+        }
+    }
+
+    fun retryPendingAndSweep(context: Context) {
+        val appContext = context.applicationContext
+        val queue = pendingQueue(appContext)
+        val batch = queue.acquireRetryBatch()
+        for (handle in batch) {
+            val result = LocalRecordingStorage.finalizeRecordingHandle(appContext, handle)
+            val remove = result !is FinalizeResult.PublicationFailed
+            queue.finishRetry(handle, remove = remove)
+        }
+        synchronized(stagingLock) {
+            val protectedPaths = inFlightStagingPaths + queue.protectedStagingPaths()
+            LocalRecordingStorage.sweepOrphanedStagingFiles(appContext, protectedPaths)
+        }
+    }
+
+    fun pendingStagedSafUris(context: Context): Set<String> =
+        pendingQueue(context.applicationContext).pendingStagedSafUris()
+}
+
+internal enum class Mp4Validation {
+    PLAYABLE,
+    INVALID,
+    UNAVAILABLE,
+}
+
 internal interface RecordingStorageBridge {
     fun probeSafDirectoryBytes(folderUri: String): Long?
     fun probeFileDescriptorBytes(fd: FileDescriptor): Long?
     fun isDescriptorSeekable(descriptor: RecordingDescriptor): Boolean = true
-    fun validatePlayableMp4(handle: LocalRecordingHandle): Boolean = true
+    fun validatePlayableMp4(handle: LocalRecordingHandle): Mp4Validation = Mp4Validation.PLAYABLE
     fun availableBytesForDirectory(dir: File): Long
     fun primaryMoviesAvailableBytes(): Long
     fun legacyMoviesOghDirectory(): File
     fun stagingDirectory(): File
+    fun reserveStagingFile(dir: File, timestamp: String): File =
+        LocalRecordingStorage.reserveUniqueFile(dir, timestamp)
     fun createSafDocument(folderUri: String, fileName: String, mimeType: String): String
     fun openSafDescriptor(uri: String): RecordingDescriptor
     fun createMediaStoreVideo(
@@ -407,24 +484,30 @@ private class AndroidRecordingStorageBridge(context: Context) : RecordingStorage
         }.getOrDefault(false)
     }
 
-    override fun validatePlayableMp4(handle: LocalRecordingHandle): Boolean {
+    override fun validatePlayableMp4(handle: LocalRecordingHandle): Mp4Validation {
         val extractor = MediaExtractor()
         var pfd: ParcelFileDescriptor? = null
         return try {
             when {
-                handle.legacyFile != null -> extractor.setDataSource(handle.legacyFile.absolutePath)
-                handle.stagingFile != null -> extractor.setDataSource(handle.stagingFile.absolutePath)
+                handle.legacyFile != null -> {
+                    if (!handle.legacyFile.exists()) return Mp4Validation.INVALID
+                    extractor.setDataSource(handle.legacyFile.absolutePath)
+                }
+                handle.stagingFile != null -> {
+                    if (!handle.stagingFile.exists()) return Mp4Validation.INVALID
+                    extractor.setDataSource(handle.stagingFile.absolutePath)
+                }
                 handle.safUri != null -> {
                     pfd = appContext.contentResolver.openFileDescriptor(handle.safUri.toUri(), "r")
-                        ?: return false
+                        ?: return Mp4Validation.UNAVAILABLE
                     extractor.setDataSource(pfd.fileDescriptor)
                 }
                 handle.mediaStoreUri != null -> {
                     pfd = appContext.contentResolver.openFileDescriptor(handle.mediaStoreUri.toUri(), "r")
-                        ?: return false
+                        ?: return Mp4Validation.UNAVAILABLE
                     extractor.setDataSource(pfd.fileDescriptor)
                 }
-                else -> return false
+                else -> return Mp4Validation.INVALID
             }
 
             var selectedTrack = -1
@@ -438,11 +521,11 @@ private class AndroidRecordingStorageBridge(context: Context) : RecordingStorage
                     selectedTrack = i
                 }
             }
-            if (selectedTrack < 0) return false
+            if (selectedTrack < 0) return Mp4Validation.INVALID
             extractor.selectTrack(selectedTrack)
-            extractor.sampleTime >= 0L
+            if (extractor.sampleTime >= 0L) Mp4Validation.PLAYABLE else Mp4Validation.INVALID
         } catch (_: Throwable) {
-            false
+            Mp4Validation.INVALID
         } finally {
             runCatching { extractor.release() }
             runCatching { pfd?.close() }
@@ -451,6 +534,11 @@ private class AndroidRecordingStorageBridge(context: Context) : RecordingStorage
 
     override fun stagingDirectory(): File =
         File(appContext.filesDir, LocalRecordingStorage.STAGING_DIRECTORY)
+
+    override fun reserveStagingFile(dir: File, timestamp: String): File =
+        LocalRecordingCoordinator.createProtectedStagingFile {
+            LocalRecordingStorage.reserveUniqueFile(dir, timestamp)
+        }
 
     override fun createSafDocument(folderUri: String, fileName: String, mimeType: String): String {
         val resolver = appContext.contentResolver
@@ -510,7 +598,10 @@ private class AndroidRecordingStorageBridge(context: Context) : RecordingStorage
         val uri = destinationUri.toUri()
         val stream = runCatching { appContext.contentResolver.openOutputStream(uri, "wt") }
             .getOrElse { error ->
-                if (error is IllegalArgumentException || error is UnsupportedOperationException) {
+                if (error is IllegalArgumentException ||
+                    error is UnsupportedOperationException ||
+                    error is FileNotFoundException
+                ) {
                     appContext.contentResolver.openOutputStream(uri, "w")
                 } else {
                     throw error
@@ -631,27 +722,38 @@ internal object LocalRecordingStorage {
         val safUri = bridge.createSafDocument(folderUri, fileName, MIME_MP4)
         return try {
             if (sdkInt >= Build.VERSION_CODES.O) {
-                val descriptor = bridge.openSafDescriptor(safUri)
-                if (bridge.isDescriptorSeekable(descriptor)) {
-                    return LocalRecordingHandle(
-                        descriptor = descriptor,
-                        safUri = safUri,
-                        filePath = safUri,
-                        displayName = fileName,
-                        folderUri = folderUri,
-                    )
+                val descriptor = try {
+                    bridge.openSafDescriptor(safUri)
+                } catch (_: UnsupportedOperationException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
                 }
-                descriptor.close()
+                if (descriptor != null) {
+                    if (bridge.isDescriptorSeekable(descriptor)) {
+                        return LocalRecordingHandle(
+                            descriptor = descriptor,
+                            safUri = safUri,
+                            filePath = safUri,
+                            displayName = fileName,
+                            folderUri = folderUri,
+                        )
+                    }
+                    descriptor.close()
+                }
             }
             val stagingDir = bridge.stagingDirectory()
+            if (!stagingDir.exists() && !stagingDir.mkdirs()) {
+                error("Could not create temporary recording directory")
+            }
             val stagingSpace = StorageCheck.Available(bridge.availableBytesForDirectory(stagingDir))
             check(RecordingPolicy.hasSufficientSpaceForStart(stagingSpace)) {
                 "Not enough temporary storage space for recording (need at least 50 MB)"
             }
-            if (!stagingDir.exists() && !stagingDir.mkdirs()) {
-                error("Could not create temporary recording directory")
-            }
-            val stagingFile = reserveUniqueFile(stagingDir, fileName.removePrefix("Ogh_").removeSuffix(".mp4"))
+            val stagingFile = bridge.reserveStagingFile(
+                stagingDir,
+                fileName.removePrefix("Ogh_").removeSuffix(".mp4"),
+            )
             LocalRecordingHandle(
                 descriptor = null,
                 safUri = safUri,
@@ -724,9 +826,18 @@ internal object LocalRecordingStorage {
         }
 
         if (detached.stagingFile != null && detached.safUri != null) {
-            if (!bridge.validatePlayableMp4(detached)) {
-                cleanupEmptyHandle(bridge, detached)
-                return FinalizeResult.Discarded
+            when (bridge.validatePlayableMp4(detached)) {
+                Mp4Validation.PLAYABLE -> Unit
+                Mp4Validation.INVALID -> {
+                    cleanupEmptyHandle(bridge, detached)
+                    return FinalizeResult.Discarded
+                }
+                Mp4Validation.UNAVAILABLE -> {
+                    return FinalizeResult.PublicationFailed(
+                        detached,
+                        "Could not verify staged recording",
+                    )
+                }
             }
             return try {
                 val copied = bridge.copyFileToSaf(detached.stagingFile, detached.safUri)
@@ -745,9 +856,18 @@ internal object LocalRecordingStorage {
         }
 
         if (detached.mediaStoreUri != null) {
-            if (!bridge.validatePlayableMp4(detached)) {
-                bridge.deleteMediaStore(detached.mediaStoreUri)
-                return FinalizeResult.Discarded
+            when (bridge.validatePlayableMp4(detached)) {
+                Mp4Validation.PLAYABLE -> Unit
+                Mp4Validation.INVALID -> {
+                    bridge.deleteMediaStore(detached.mediaStoreUri)
+                    return FinalizeResult.Discarded
+                }
+                Mp4Validation.UNAVAILABLE -> {
+                    return FinalizeResult.PublicationFailed(
+                        detached,
+                        "Could not verify recording in Movies/Ogh",
+                    )
+                }
             }
             return if (sdkInt >= Build.VERSION_CODES.Q) {
                 runCatching { bridge.clearMediaStorePending(detached.mediaStoreUri) }
@@ -775,15 +895,21 @@ internal object LocalRecordingStorage {
         }
 
         if (detached.safUri != null) {
-            if (!bridge.validatePlayableMp4(detached)) {
-                bridge.deleteSafDocument(detached.safUri)
-                return FinalizeResult.Discarded
+            return when (bridge.validatePlayableMp4(detached)) {
+                Mp4Validation.PLAYABLE -> FinalizeResult.Saved(detached.displayName)
+                Mp4Validation.INVALID -> {
+                    bridge.deleteSafDocument(detached.safUri)
+                    FinalizeResult.Discarded
+                }
+                Mp4Validation.UNAVAILABLE -> FinalizeResult.PublicationFailed(
+                    detached,
+                    "Could not verify recording in selected folder",
+                )
             }
-            return FinalizeResult.Saved(detached.displayName)
         }
 
         if (detached.legacyFile != null) {
-            if (!bridge.validatePlayableMp4(detached)) {
+            if (bridge.validatePlayableMp4(detached) != Mp4Validation.PLAYABLE) {
                 detached.legacyFile.delete()
                 return FinalizeResult.Discarded
             }
@@ -847,6 +973,7 @@ private class AndroidRecordingLibraryBridge(context: Context) : RecordingLibrary
             DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         )
         val items = mutableListOf<LocalRecordingItem>()
+        val pendingStagedUris = LocalRecordingCoordinator.pendingStagedSafUris(appContext)
         appContext.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
             val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
             val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
@@ -861,6 +988,7 @@ private class AndroidRecordingLibraryBridge(context: Context) : RecordingLibrary
                 val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
                 val modified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
+                if (docUri in pendingStagedUris) continue
                 items += LocalRecordingItem(
                     id = docUri,
                     displayName = name.ifBlank { "recording.mp4" },

@@ -294,11 +294,14 @@ Stream state and `RecordingState` (`IDLE`, `PREPARING`, `STARTING`,
 Storage routing:
 
 - **Custom folder (SAF `OpenDocumentTree`, any API):** persists read+write URI
-  access (saving the new URI before releasing the previous grant). Uses a
-  direct seekable `FileDescriptor` on API 26+ when supported by the provider,
-  falling back to temporary staging under `filesDir/recordings_staging` and
-  copying to SAF on stop (with a persisted retry queue for failed copies and
-  orphan cleanup that skips active/queued files).
+  access (awaiting durable settings persistence before releasing the previous
+  grant). Uses a direct seekable `FileDescriptor` on API 26+ when supported by
+  the provider, falling back to temporary staging under
+  `filesDir/recordings_staging` and copying to SAF on stop (with a persisted
+  retry queue for failed copies and orphan cleanup that skips active/queued
+  files). Ogh itself never uploads recordings, though a user-selected SAF
+  folder may be backed by a document provider that syncs or uploads files under
+  its own policy.
 - **Default `Movies/Ogh` (API 29+):** creates a `MediaStore` video entry with
   `IS_PENDING = 1`, clears to `0` after `MediaExtractor` playability checks,
   and requires no extra storage permission. Note: after uninstall/reinstall,
@@ -646,7 +649,7 @@ and test boundary, not a separately shipped desktop application.
 | OAuth tokens/account IDs | `TokenManager` + encrypted provider fields | AES-256-GCM with Android Keystore |
 | Custom pause image | external document provider | retained read URI only |
 | Custom recording folder | external SAF document tree | retained read+write URI only |
-| Local recordings (MP4) | SAF folder, `MediaStore` `Movies/Ogh` (API 29+), or `Movies/Ogh` (API 24–28) | local device storage; never uploaded |
+| Local recordings (MP4) | SAF folder, `MediaStore` `Movies/Ogh` (API 29+), or `Movies/Ogh` (API 24–28) | never uploaded by Ogh; custom SAF providers may sync/upload |
 | Pending publication retries | private SharedPreferences (`ogh_pending_publications`) | local metadata until retried/deleted |
 | Provider ingest credentials | preparation/session memory | never persisted |
 | MediaProjection result | active process/session memory | never persisted |

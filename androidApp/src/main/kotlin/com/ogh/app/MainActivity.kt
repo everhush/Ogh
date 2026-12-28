@@ -387,11 +387,19 @@ class MainActivity : ComponentActivity() {
             Toast.makeText(this, "Could not keep access to that folder", Toast.LENGTH_LONG).show()
             return@registerForActivityResult
         }
-        // Persist the new URI before releasing the old grant so a failure cannot leave an orphan setting.
-        viewModel.updateVideoSettings(
-            viewModel.videoSettings.value.copy(recordingFolderUri = uri.toString()),
-        )
-        if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
+        lifecycleScope.launch {
+            val saved = viewModel.updateRecordingFolderUri(uri.toString())
+            if (saved) {
+                if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
+            } else {
+                if (previous != uri) releaseRecordingFolderPermission(uri)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Could not save the selected folder",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     /** Handles notification permission request result (Android 13+). */
@@ -623,6 +631,9 @@ class MainActivity : ComponentActivity() {
                                         streamState = streamState,
                                         recordingState = recordingState,
                                         isVideoPaused = isVideoPaused,
+                                        hasActiveAudio = audioSettings.enableMicrophone ||
+                                            (audioSettings.enableSystemAudio &&
+                                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q),
                                         enabledDestinationCount = destinations.count { it.enabled },
                                         serviceReady = previewServiceReady,
                                         modifier = modifier,
@@ -1375,8 +1386,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun clearRecordingFolder() {
-        viewModel.videoSettings.value.recordingFolderUri?.toUri()?.let(::releaseRecordingFolderPermission)
-        viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(recordingFolderUri = null))
+        val previous = viewModel.videoSettings.value.recordingFolderUri?.toUri()
+        lifecycleScope.launch {
+            val saved = viewModel.updateRecordingFolderUri(null)
+            if (saved) {
+                if (previous != null) releaseRecordingFolderPermission(previous)
+            } else {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Could not reset the recording folder",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+        }
     }
 
     private fun openExternalUrl(url: String) {

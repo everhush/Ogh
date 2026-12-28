@@ -187,7 +187,7 @@ class LocalRecordingStorageTest {
 
     @Test
     fun finalize_invalidMp4_discardsAndDeletesTarget() {
-        val bridge = FakeStorageBridge(tempFolder.root, validMp4 = false)
+        val bridge = FakeStorageBridge(tempFolder.root, mp4Validation = Mp4Validation.INVALID)
         val legacyFile = File(tempFolder.root, "bad.mp4").apply { writeText("corrupt") }
         val handle = LocalRecordingHandle(
             descriptor = null,
@@ -199,6 +199,86 @@ class LocalRecordingStorageTest {
         val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 28)
         assertIs<FinalizeResult.Discarded>(result)
         assertFalse(legacyFile.exists())
+    }
+
+    @Test
+    fun finalize_unavailableValidation_preservesSafAndMediaStoreForRetry() {
+        val bridge = FakeStorageBridge(tempFolder.root, mp4Validation = Mp4Validation.UNAVAILABLE)
+        val safHandle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/42",
+            filePath = "content://saf/doc/42",
+            displayName = "saf.mp4",
+            hasMuxedFrames = true,
+        )
+        val mediaHandle = LocalRecordingHandle(
+            descriptor = null,
+            mediaStoreUri = "content://media/video/42",
+            filePath = "content://media/video/42",
+            displayName = "ms.mp4",
+            hasMuxedFrames = true,
+        )
+
+        val safResult = LocalRecordingStorage.finalizeRecordingHandle(bridge, safHandle, sdkInt = 34)
+        val mediaResult = LocalRecordingStorage.finalizeRecordingHandle(bridge, mediaHandle, sdkInt = 34)
+
+        assertIs<FinalizeResult.PublicationFailed>(safResult)
+        assertIs<FinalizeResult.PublicationFailed>(mediaResult)
+        assertTrue(bridge.deletedSafUris.isEmpty())
+        assertTrue(bridge.deletedMediaStoreUris.isEmpty())
+    }
+
+    @Test
+    fun pendingPublicationJsonCodec_retainsDirectSafHandle() {
+        val directSaf = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/77",
+            filePath = "content://saf/doc/77",
+            displayName = "direct.mp4",
+            folderUri = "content://tree/custom",
+            hasMuxedFrames = true,
+        )
+        val encoded = PendingPublicationJsonCodec.encode(listOf(directSaf))
+        val decoded = PendingPublicationJsonCodec.decode(encoded)
+        assertEquals(1, decoded.size)
+        assertEquals("content://saf/doc/77", decoded.single().safUri)
+        assertNull(decoded.single().stagingFile)
+    }
+
+    @Test
+    fun openSafHandle_createsStagingDirBeforeSpaceCheck_andFallsBackWhenRwUnsupported() {
+        val bridge = FakeStorageBridge(
+            tempFolder.root,
+            openSafError = UnsupportedOperationException("rw unsupported"),
+            requireExistingDirForSpace = true,
+        )
+        val handle = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 30,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+
+        assertTrue(handle.isUsingStaging)
+        assertTrue(handle.stagingFile!!.exists())
+        assertTrue(bridge.deletedSafUris.isEmpty())
+    }
+
+    @Test
+    fun openSafHandle_preservesSecurityFailureWithoutStagingFallback() {
+        val bridge = FakeStorageBridge(
+            tempFolder.root,
+            openSafError = SecurityException("permission revoked"),
+        )
+        val result = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 30,
+            timestamp = "2026-04-01_12-00-00",
+        )
+
+        assertTrue(result.isFailure)
+        assertEquals(listOf("content://saf/doc/1"), bridge.deletedSafUris)
     }
 
     @Test
@@ -385,9 +465,11 @@ private class FakeStorageBridge(
     private val directoryBytes: Long = 200L * 1024L * 1024L,
     private val safBytes: Long? = 200L * 1024L * 1024L,
     private val descriptorSeekable: Boolean = true,
-    private val validMp4: Boolean = true,
+    private val mp4Validation: Mp4Validation = Mp4Validation.PLAYABLE,
     private val clearPendingUpdatedRows: Int = 1,
     private val safCopyFails: Boolean = false,
+    private val openSafError: Throwable? = null,
+    private val requireExistingDirForSpace: Boolean = false,
 ) : RecordingStorageBridge {
     val deletedMediaStoreUris = mutableListOf<String>()
     val deletedSafUris = mutableListOf<String>()
@@ -397,15 +479,19 @@ private class FakeStorageBridge(
     override fun probeSafDirectoryBytes(folderUri: String): Long? = safBytes
     override fun probeFileDescriptorBytes(fd: FileDescriptor): Long? = safBytes
     override fun isDescriptorSeekable(descriptor: RecordingDescriptor): Boolean = descriptorSeekable
-    override fun validatePlayableMp4(handle: LocalRecordingHandle): Boolean = validMp4
-    override fun availableBytesForDirectory(dir: File): Long = directoryBytes
+    override fun validatePlayableMp4(handle: LocalRecordingHandle): Mp4Validation = mp4Validation
+    override fun availableBytesForDirectory(dir: File): Long =
+        if (requireExistingDirForSpace && !dir.exists()) 0L else directoryBytes
     override fun primaryMoviesAvailableBytes(): Long = primaryBytes
     override fun legacyMoviesOghDirectory(): File = File(root, "Movies/Ogh")
     override fun stagingDirectory(): File = File(root, "staging")
     override fun createSafDocument(folderUri: String, fileName: String, mimeType: String): String =
         "content://saf/doc/${nextSafId++}"
 
-    override fun openSafDescriptor(uri: String): RecordingDescriptor = FakeDescriptor()
+    override fun openSafDescriptor(uri: String): RecordingDescriptor {
+        openSafError?.let { throw it }
+        return FakeDescriptor()
+    }
     override fun createMediaStoreVideo(
         fileName: String,
         mimeType: String,

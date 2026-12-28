@@ -220,6 +220,10 @@ fun PreviewScreen(
                         val primaryMessage = when {
                             showStreamLine -> text.message
                             !state.recordingStatusMessage.isNullOrBlank() -> state.recordingStatusMessage
+                            state.recordingState == RecordingState.RECORDING -> "Recording"
+                            state.recordingState == RecordingState.PREPARING -> "Preparing recording…"
+                            state.recordingState == RecordingState.STARTING -> "Starting recording…"
+                            state.recordingState == RecordingState.SAVING -> "Saving recording…"
                             else -> "Ready to record"
                         }
                         SessionStatus(

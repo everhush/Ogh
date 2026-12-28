@@ -6,6 +6,8 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.ogh.app.LocalRecordingCoordinator
+import com.ogh.app.LocalRecordingHandle
 import com.ogh.app.LocalRecordingListener
 import com.ogh.app.LocalRecordingLibrary
 import com.ogh.app.LocalRecordingStorage
@@ -35,14 +37,17 @@ import com.ogh.shared.validation.RtmpValidator
 import com.pedro.common.ConnectChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Level
 import java.util.logging.Logger
 
@@ -115,9 +120,14 @@ class StreamViewModel(
     private var recordingTickerJob: Job? = null
     private var recordingHasAudioTrack: Boolean = false
     private var recordingGeneration: Long = 0L
+    private var recordingsLoadGeneration: Long = 0L
     private var providerEndpoints: Map<DestinationType, String> = emptyMap()
     private var settingsSnapshot = AppSettings()
-    private val settingsSaveRequests = Channel<AppSettings>(Channel.CONFLATED)
+    private data class PendingSave(val revision: Long, val settings: AppSettings)
+    private data class SaveOutcome(val revision: Long, val succeeded: Boolean)
+    private var latestSettingsRevision = 0L
+    private val saveOutcome = MutableStateFlow(SaveOutcome(revision = 0L, succeeded = true))
+    private val settingsSaveRequests = Channel<PendingSave>(Channel.CONFLATED)
     private var stopRequested = false
 
     val isConfigurationLocked: Boolean
@@ -134,8 +144,9 @@ class StreamViewModel(
             viewModelScope.launch {
                 applySettingsSnapshot(settingsStore.load())
                 _settingsLoaded.value = true
-                for (snapshot in settingsSaveRequests) {
-                    settingsStore.save(snapshot)
+                for ((revision, snapshot) in settingsSaveRequests) {
+                    val succeeded = runCatching { settingsStore.save(snapshot) }.isSuccess
+                    saveOutcome.value = SaveOutcome(revision, succeeded)
                 }
             }
         }
@@ -275,6 +286,14 @@ class StreamViewModel(
         persistSettings()
     }
 
+    /** Persists a custom recording folder URI (or null for default) and awaits durable save. */
+    suspend fun updateRecordingFolderUri(uri: String?): Boolean {
+        if (isConfigurationLocked) return false
+        _videoSettings.value = _videoSettings.value.copy(recordingFolderUri = uri)
+        val targetRevision = persistSettings()
+        return saveOutcome.first { it.revision >= targetRevision }.succeeded
+    }
+
     private fun applySettingsSnapshot(settings: AppSettings) {
         settingsSnapshot = settings
         _videoSettings.value = settings.videoSettings
@@ -282,14 +301,20 @@ class StreamViewModel(
         _streamMetadata.value = settings.streamMetadata
     }
 
-    private fun persistSettings() {
+    private fun persistSettings(): Long {
+        val revision = ++latestSettingsRevision
         val snapshot = settingsSnapshot.copy(
             videoSettings = _videoSettings.value,
             audioSettings = _audioSettings.value,
             streamMetadata = _streamMetadata.value,
         )
         settingsSnapshot = snapshot
-        if (settingsStore != null) settingsSaveRequests.trySend(snapshot)
+        if (settingsStore == null) {
+            saveOutcome.value = SaveOutcome(revision, succeeded = true)
+        } else {
+            settingsSaveRequests.trySend(PendingSave(revision, snapshot))
+        }
+        return revision
     }
 
     // --- Streaming ---
@@ -332,11 +357,13 @@ class StreamViewModel(
         _statusMessage.value = "Preparing stream…"
         _destinationStatuses.value = emptyMap()
         stopRequested = false
+        ScreenCaptureService.instance?.setStreamPreparing(true)
         return true
     }
 
     /** Returns to an actionable state when preparation is cancelled or fails. */
     fun preparationFailed(message: String, isError: Boolean = true) {
+        ScreenCaptureService.instance?.setStreamPreparing(false)
         _streamState.value = if (isError) StreamState.ERROR else StreamState.IDLE
         _statusMessage.value = message
         _isSourceSwitching.value = false
@@ -444,6 +471,7 @@ class StreamViewModel(
         recordingGeneration++
         _recordingState.value = RecordingState.PREPARING
         _recordingStatusMessage.value = "Preparing recording…"
+        ScreenCaptureService.instance?.setRecordingPreparing(true)
         return true
     }
 
@@ -455,6 +483,7 @@ class StreamViewModel(
         _recordingStatusMessage.value = message
         _recordingElapsedSeconds.value = 0L
         recordingHasAudioTrack = false
+        ScreenCaptureService.instance?.abortRecordingPreparation()
     }
 
     /**
@@ -475,6 +504,7 @@ class StreamViewModel(
             return
         }
 
+        val appContext = context.applicationContext
         val generation = recordingGeneration
         val video = _videoSettings.value
         val audio = _audioSettings.value
@@ -482,38 +512,52 @@ class StreamViewModel(
         val destCount = destinationRepository.getEnabledDestinations().size
 
         viewModelScope.launch {
-            val handleResult = withContext(Dispatchers.IO) {
-                LocalRecordingStorage.openRecordingHandle(context, folderUri)
-            }
-            val handle = handleResult.getOrElse { error ->
-                if (generation == recordingGeneration) {
-                    recordingPreparationFailed(error.message ?: "Could not open recording folder")
+            val unownedHandle = AtomicReference<LocalRecordingHandle?>(null)
+            try {
+                val handleResult = withContext(Dispatchers.IO) {
+                    LocalRecordingStorage.openRecordingHandle(appContext, folderUri).also { result ->
+                        result.onSuccess { unownedHandle.set(it) }
+                    }
                 }
-                return@launch
-            }
-            if (generation != recordingGeneration) {
-                withContext(Dispatchers.IO) {
-                    LocalRecordingStorage.finalizeRecordingHandle(context, handle)
+                val handle = handleResult.getOrElse { error ->
+                    if (generation == recordingGeneration) {
+                        recordingPreparationFailed(error.message ?: "Could not open recording folder")
+                    } else {
+                        service.abortRecordingPreparation()
+                    }
+                    return@launch
                 }
-                return@launch
-            }
+                if (generation != recordingGeneration) {
+                    service.abortRecordingPreparation()
+                    return@launch
+                }
 
-            service.recordingCallback = this@StreamViewModel
-            val startError = service.startLocalRecording(
-                handle = handle,
-                resultCode = resultCode,
-                data = data,
-                videoSettings = video,
-                audioSettings = audio,
-                enabledDestinationCount = destCount,
-            )
-            if (startError != null) {
-                recordingPreparationFailed(startError)
-            } else {
-                recordingHasAudioTrack = service.hasRecordingAudioTrack()
-                if (_recordingState.value == RecordingState.PREPARING) {
-                    _recordingState.value = RecordingState.STARTING
-                    _recordingStatusMessage.value = "Starting recording…"
+                service.recordingCallback = this@StreamViewModel
+                unownedHandle.set(null)
+                val startError = service.startLocalRecording(
+                    handle = handle,
+                    resultCode = resultCode,
+                    data = data,
+                    videoSettings = video,
+                    audioSettings = audio,
+                    enabledDestinationCount = destCount,
+                )
+                if (startError != null) {
+                    recordingPreparationFailed(startError)
+                } else {
+                    recordingHasAudioTrack = service.hasRecordingAudioTrack()
+                    if (_recordingState.value == RecordingState.PREPARING) {
+                        _recordingState.value = RecordingState.STARTING
+                        _recordingStatusMessage.value = "Starting recording…"
+                    }
+                }
+            } finally {
+                val leftover = unownedHandle.getAndSet(null)
+                if (leftover != null) {
+                    service.abortRecordingPreparation()
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        LocalRecordingCoordinator.finalizeAndRecordFailure(appContext, leftover)
+                    }
                 }
             }
         }
@@ -571,7 +615,11 @@ class StreamViewModel(
                 _recordingState.value = RecordingState.SAVING
                 _recordingStatusMessage.value = snapshot.recordingStatusMessage ?: "Saving recording…"
             }
-            _recordingState.value.isActive -> {
+            _recordingState.value in setOf(
+                RecordingState.STARTING,
+                RecordingState.RECORDING,
+                RecordingState.SAVING,
+            ) -> {
                 stopRecordingTicker()
                 _recordingState.value = snapshot.recordingState
                 _recordingStatusMessage.value = snapshot.recordingStatusMessage
@@ -676,6 +724,7 @@ class StreamViewModel(
         needsStoragePermission: Boolean = false,
         sdkInt: Int = Build.VERSION.SDK_INT,
     ) {
+        val generation = ++recordingsLoadGeneration
         val folderLabel = if (folderUri.isNullOrBlank()) "Movies/Ogh" else "Custom local folder"
         val noteMessage = when {
             !folderUri.isNullOrBlank() -> "Shows MP4 files in the selected folder."
@@ -708,6 +757,7 @@ class StreamViewModel(
                     LocalRecordingLibrary.listRecordings(context, folderUri, sdkInt)
                 }
             }.onSuccess { items ->
+                if (generation != recordingsLoadGeneration) return@launch
                 _recordingsUiState.value = RecordingsUiState(
                     items = items,
                     isLoading = false,
@@ -715,6 +765,7 @@ class StreamViewModel(
                     noteMessage = noteMessage,
                 )
             }.onFailure { error ->
+                if (generation != recordingsLoadGeneration) return@launch
                 _recordingsUiState.value = RecordingsUiState(
                     items = emptyList(),
                     isLoading = false,
@@ -792,6 +843,7 @@ class StreamViewModel(
     fun stopStreaming() {
         stopRequested = true
         val service = ScreenCaptureService.instance
+        service?.setStreamPreparing(false)
         val keepRecording = _recordingState.value.isActive || service?.hasActiveRecordingWork() == true
         if (keepRecording) {
             service?.stopStreamOnly()
@@ -923,7 +975,6 @@ class StreamViewModel(
         if (stopRequested) return
         _streamState.value = StreamState.ERROR
         _statusMessage.value = "Connection failed: $reason"
-        _destinationStatuses.value = emptyMap()
         if (!_recordingState.value.isActive) _isVideoPaused.value = false
         log(Subsystems.RTMP, LogLevel.ERROR, "Connection failed: $reason")
     }
@@ -937,7 +988,6 @@ class StreamViewModel(
         _streamState.value = StreamState.STOPPED
         _statusMessage.value = "Disconnected"
         _streamingStats.value = StreamingStats()
-        _destinationStatuses.value = emptyMap()
         if (!_recordingState.value.isActive) _isVideoPaused.value = false
         log(Subsystems.RTMP, LogLevel.WARNING, "Disconnected from server")
     }
@@ -946,7 +996,6 @@ class StreamViewModel(
         if (stopRequested) return
         _streamState.value = StreamState.ERROR
         _statusMessage.value = "Authentication failed"
-        _destinationStatuses.value = emptyMap()
         if (!_recordingState.value.isActive) _isVideoPaused.value = false
         log(Subsystems.RTMP, LogLevel.ERROR, "Authentication error")
     }

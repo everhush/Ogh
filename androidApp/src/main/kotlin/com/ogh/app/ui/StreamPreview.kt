@@ -47,6 +47,7 @@ fun StreamPreview(
     streamState: StreamState,
     recordingState: RecordingState = RecordingState.IDLE,
     isVideoPaused: Boolean = streamState == StreamState.PAUSED,
+    hasActiveAudio: Boolean = true,
     enabledDestinationCount: Int,
     serviceReady: Boolean,
     modifier: Modifier = Modifier,
@@ -63,10 +64,14 @@ fun StreamPreview(
     when {
         isVideoPaused -> PreviewMessage(
             title = "Video hidden",
-            message = if (streamState == StreamState.PAUSED) {
-                "The pause image is live while the stream stays connected."
-            } else {
-                "The pause image is being recorded while audio remains active."
+            message = when {
+                streamState == StreamState.PAUSED -> {
+                    "The pause image is live while the stream stays connected."
+                }
+                hasActiveAudio -> {
+                    "The pause image is being recorded while audio remains active."
+                }
+                else -> "The pause image is being recorded."
             },
             modifier = modifier,
         )

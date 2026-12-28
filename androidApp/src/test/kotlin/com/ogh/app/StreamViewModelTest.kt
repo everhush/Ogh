@@ -651,10 +651,83 @@ class StreamViewModelTest {
         assertFalse(needsLegacyStoragePermission(folderUri = null, sdkInt = 29))
         assertFalse(needsLegacyStoragePermission(folderUri = "content://tree/custom", sdkInt = 24))
     }
+
+    @Test
+    fun syncFromService_preservesClientOwnedRecordingPreparingState() {
+        val vm = StreamViewModel()
+        assertTrue(vm.beginRecordingPreparing())
+
+        val idleSnapshot = ScreenCaptureService.SessionSnapshot(
+            isStreaming = false,
+            isRecording = false,
+            recordingState = RecordingState.IDLE,
+            recordingStartedElapsedMs = 0L,
+            recordingStatusMessage = null,
+            recordingHasAudioTrack = false,
+            isVideoPaused = false,
+            selectedVideoSource = VideoSource.SCREEN,
+            micEnabled = true,
+            systemAudioEnabled = false,
+            streamStartedElapsedMs = 0L,
+        )
+
+        vm.syncFromService(idleSnapshot)
+
+        assertEquals(RecordingState.PREPARING, vm.recordingState.value)
+    }
+
+    @Test
+    fun terminalRtmpCallbacks_retainDestinationFailureStatusesUntilNextAttempt() {
+        val vm = StreamViewModel()
+        val listener = vm.destinationStatusListenerFor(listOf("a", "b"))
+        listener(0, DestinationConnectionStatus.LIVE)
+        listener(1, DestinationConnectionStatus.FAILED)
+
+        vm.onConnectionFailed("All destinations failed to connect")
+        assertEquals(
+            mapOf(
+                "a" to DestinationConnectionStatus.LIVE,
+                "b" to DestinationConnectionStatus.FAILED,
+            ),
+            vm.destinationStatuses.value,
+        )
+
+        vm.onDisconnect()
+        assertEquals(2, vm.destinationStatuses.value.size)
+
+        vm.onAuthError()
+        assertEquals(2, vm.destinationStatuses.value.size)
+
+        vm.stopStreaming()
+        assertTrue(vm.destinationStatuses.value.isEmpty())
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun updateRecordingFolderUri_awaitsDurablePersistenceAndReportsFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val store = DelayedFirstSaveStore()
+            val vm = StreamViewModel(store)
+            advanceUntilIdle()
+
+            val firstSaved = vm.updateRecordingFolderUri("content://tree/a")
+            assertTrue(firstSaved)
+            assertEquals("content://tree/a", store.persisted.videoSettings.recordingFolderUri)
+
+            store.failNextSave = true
+            val failedSave = vm.updateRecordingFolderUri(null)
+            assertFalse(failedSave)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }
 
 private class DelayedFirstSaveStore : AppSettingsStore {
     var saveCount = 0
+    var failNextSave = false
     var persisted = AppSettings()
 
     override suspend fun load(): AppSettings = AppSettings()
@@ -662,6 +735,10 @@ private class DelayedFirstSaveStore : AppSettingsStore {
     override suspend fun save(settings: AppSettings) {
         saveCount += 1
         if (saveCount == 1) delay(100)
+        if (failNextSave) {
+            failNextSave = false
+            error("disk full")
+        }
         persisted = settings
     }
 }

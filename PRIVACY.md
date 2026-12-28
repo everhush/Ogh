@@ -43,16 +43,19 @@ persistent read-only document URI so it can display that image during a stream.
 The image remains with the user's document provider; Ogh does not copy or upload
 it. Choosing the default logo releases Ogh's retained URI permission.
 
-When the user uses local MP4 recording, recordings are saved strictly on the
-device—either to the default `Movies/Ogh` folder or to a user-selected folder
-via Android's Storage Access Framework (for which Ogh retains a read+write
-folder URI permission until changed or reset). On Android 7.0–9 (API 24–28),
-default `Movies/Ogh` access uses `WRITE_EXTERNAL_STORAGE` scoped to those
-versions. On Android 10+ (API 29+), Ogh uses `MediaStore` without requesting
-broad media-library access, so after uninstalling and reinstalling Ogh the
-in-app **Recordings** list displays entries created by the current install (or
-MP4 files in a user-selected folder). Ogh never uploads recordings, and
-temporary staging files used for non-seekable destinations remain inside
+When the user uses local MP4 recording, Ogh saves recordings to the default
+`Movies/Ogh` folder on the device or to a user-selected folder via Android's
+Storage Access Framework (for which Ogh retains a read+write folder URI
+permission until changed or reset). On Android 7.0–9 (API 24–28), default
+`Movies/Ogh` access uses `WRITE_EXTERNAL_STORAGE` scoped to those versions. On
+Android 10+ (API 29+), Ogh uses `MediaStore` without requesting broad
+media-library access, so after uninstalling and reinstalling Ogh the in-app
+**Recordings** list displays entries created by the current install (or MP4
+files in a user-selected folder). Ogh has no upload service and never uploads
+recordings itself, though a user-selected Storage Access Framework folder may
+be backed by a document provider that syncs or uploads files under its own
+policy, so on-device-only storage is not guaranteed for custom folders.
+Temporary staging files used for non-seekable destinations remain inside
 private app storage until copied and deleted. Playback opens the user's chosen
 video player app with a temporary read-only content URI grant.
 

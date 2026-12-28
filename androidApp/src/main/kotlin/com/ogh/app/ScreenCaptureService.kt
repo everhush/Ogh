@@ -150,9 +150,6 @@ class ScreenCaptureService : Service() {
     @Volatile
     private var streamStartedElapsedMs = 0L
 
-    private val pendingPublications by lazy {
-        PendingPublicationQueue(SharedPrefsPendingPublicationStore(applicationContext))
-    }
     private val publicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val storageCheckRunnable: Runnable = object : Runnable {
@@ -216,6 +213,9 @@ class ScreenCaptureService : Service() {
     private var pauseImageUri: String? = null
     private var videoPaused = false
     private var sessionPrepared = false
+    private var isForegroundService = false
+    private var pendingStreamPreparation = false
+    private var pendingRecordingPreparation = false
     private var previewSurface: Surface? = null
     private var preparedPreview: PreviewConfiguration? = null
 
@@ -300,6 +300,9 @@ class ScreenCaptureService : Service() {
             previewSurface = null
             preparedPreview = null
             sessionPrepared = false
+            isForegroundService = false
+            pendingStreamPreparation = false
+            pendingRecordingPreparation = false
             streamStartedElapsedMs = 0L
             videoPaused = false
             connectionCallback = null
@@ -318,8 +321,7 @@ class ScreenCaptureService : Service() {
                     }
                 }
                 if (detached != null) {
-                    val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, detached)
-                    pendingPublications.recordIfFailed(result)
+                    LocalRecordingCoordinator.finalizeAndRecordFailure(applicationContext, detached)
                 }
                 if (streamForDestroy != null) {
                     runCatching { streamForDestroy.release() }
@@ -345,6 +347,9 @@ class ScreenCaptureService : Service() {
         previewSurface = null
         preparedPreview = null
         sessionPrepared = false
+        isForegroundService = false
+        pendingStreamPreparation = false
+        pendingRecordingPreparation = false
         streamStartedElapsedMs = 0L
         videoPaused = false
         connectionCallback = null
@@ -380,19 +385,30 @@ class ScreenCaptureService : Service() {
     /** Retries any pending publication jobs and sweeps orphaned staging files off-thread. */
     fun retryPendingPublicationsAsync() {
         publicationScope.launch {
-            val activeStagingPath = synchronized(recordingHandleLock) {
-                activeRecordingHandle?.stagingFile?.absolutePath
-            }
-            val batch = pendingPublications.acquireRetryBatch()
-            for (handle in batch) {
-                val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
-                val remove = result !is FinalizeResult.PublicationFailed
-                pendingPublications.finishRetry(handle, remove = remove)
-            }
-            val protectedPaths = pendingPublications.protectedStagingPaths().let { paths ->
-                if (activeStagingPath != null) paths + activeStagingPath else paths
-            }
-            LocalRecordingStorage.sweepOrphanedStagingFiles(applicationContext, protectedPaths)
+            LocalRecordingCoordinator.retryPendingAndSweep(applicationContext)
+        }
+    }
+
+    @Synchronized
+    fun setStreamPreparing(preparing: Boolean) {
+        pendingStreamPreparation = preparing
+        if (!preparing) finishSessionIfIdleAndNotPreviewing()
+    }
+
+    @Synchronized
+    fun setRecordingPreparing(preparing: Boolean) {
+        pendingRecordingPreparation = preparing
+        if (!preparing) finishSessionIfIdleAndNotPreviewing()
+    }
+
+    private fun finishSessionIfIdleAndNotPreviewing() {
+        if (!isSessionActive() &&
+            !hasActiveRecordingWork() &&
+            !pendingStreamPreparation &&
+            !pendingRecordingPreparation &&
+            (isForegroundService || sessionPrepared || mediaProjection != null)
+        ) {
+            finishSession()
         }
     }
 
@@ -566,7 +582,8 @@ class ScreenCaptureService : Service() {
         applyCameraOrientation()
         val needsProjection = selectedVideoSource == VideoSource.SCREEN ||
             (systemAudioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-        if (needsProjection && (resultCode == null || data == null)) {
+        val reuseExistingProjection = resultCode == null && data == null && mediaProjection != null
+        if (needsProjection && !reuseExistingProjection && (resultCode == null || data == null)) {
             Log.e(TAG, "MediaProjection permission is required for the selected sources")
             return false
         }
@@ -577,16 +594,26 @@ class ScreenCaptureService : Service() {
             usesMicrophone = micEnabled,
         )
         if (multiStream.isStreaming) stopStream()
-        closeScreenSource()
-        clearMediaProjection()
-        val projection = if (needsProjection) {
-            mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
-                ?: run {
-                    Log.e(TAG, "Failed to obtain MediaProjection")
-                    return false
-                }
-        } else null
-        installMediaProjection(projection)
+        val projection = when {
+            !needsProjection -> {
+                closeScreenSource()
+                clearMediaProjection()
+                null
+            }
+            reuseExistingProjection -> mediaProjection
+            else -> {
+                closeScreenSource()
+                clearMediaProjection()
+                mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
+                    ?: run {
+                        Log.e(TAG, "Failed to obtain MediaProjection")
+                        return false
+                    }
+            }
+        }
+        if (!reuseExistingProjection) {
+            installMediaProjection(projection)
+        }
 
         return try {
             if (!canReusePreview) {
@@ -816,6 +843,7 @@ class ScreenCaptureService : Service() {
         require(endpoints.size == destinationCount) {
             "Expected $destinationCount destinations, got ${endpoints.size}"
         }
+        pendingStreamPreparation = false
         val startedIndices = mutableListOf<Int>()
         return runCatching {
             endpoints.forEachIndexed { index, endpoint ->
@@ -850,6 +878,7 @@ class ScreenCaptureService : Service() {
         audioSettings: AudioSettings,
         enabledDestinationCount: Int,
     ): String? {
+        pendingRecordingPreparation = false
         if (hasActiveRecordingWork()) {
             finalizeDetachedHandleInBackground(handle)
             return "A recording is already active"
@@ -864,7 +893,7 @@ class ScreenCaptureService : Service() {
             }
             if (!prepareStream(resultCode, data, videoSettings, audioSettings)) {
                 finalizeDetachedHandleInBackground(handle)
-                finishSession()
+                if (!pendingStreamPreparation) finishSession()
                 return "Failed to prepare capture source"
             }
         }
@@ -1019,6 +1048,7 @@ class ScreenCaptureService : Service() {
         recordingCallback?.onRecordingSaving()
 
         publicationScope.launch {
+            var finalized = false
             try {
                 synchronized(recordStopLock) {
                     try {
@@ -1029,8 +1059,8 @@ class ScreenCaptureService : Service() {
                         controllerForStop.clearStopPending()
                     }
                 }
-                val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
-                pendingPublications.recordIfFailed(result)
+                val result = LocalRecordingCoordinator.finalizeAndRecordFailure(applicationContext, handle)
+                finalized = true
                 projectionCallbackHandler.post {
                     onRecordingFinalized(result, reason, isError, lowStorage)
                 }
@@ -1041,7 +1071,13 @@ class ScreenCaptureService : Service() {
                     handle.copy(descriptor = null),
                     error.message ?: "Could not save recording",
                 )
-                pendingPublications.recordIfFailed(fallback)
+                if (!finalized) {
+                    LocalRecordingCoordinator.recordFailureAndUnprotect(
+                        applicationContext,
+                        handle,
+                        fallback,
+                    )
+                }
                 projectionCallbackHandler.post {
                     onRecordingFinalized(fallback, reason, isError = true, lowStorage = lowStorage)
                 }
@@ -1098,7 +1134,11 @@ class ScreenCaptureService : Service() {
             callback?.onRecordingStopped(saved = saved, message = message)
         }
 
-        if (RecordingPolicy.shouldFinishSession(isStreaming = isStreaming(), isRecording = hasActiveRecordingWork())) {
+        if (RecordingPolicy.shouldFinishSession(
+                isStreaming = isStreaming(),
+                isRecording = hasActiveRecordingWork() || pendingRecordingPreparation,
+            ) && !pendingStreamPreparation
+        ) {
             finishSession()
         } else {
             updateNotification(activeNotificationText())
@@ -1107,8 +1147,7 @@ class ScreenCaptureService : Service() {
 
     private fun finalizeDetachedHandleInBackground(handle: LocalRecordingHandle) {
         publicationScope.launch {
-            val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
-            pendingPublications.recordIfFailed(result)
+            LocalRecordingCoordinator.finalizeAndRecordFailure(applicationContext, handle)
         }
     }
 
@@ -1151,7 +1190,11 @@ class ScreenCaptureService : Service() {
         outputs.endCurrentAttempt()
         statusRouter.clear()
         connectionCallback = null
-        if (RecordingPolicy.shouldFinishSession(isStreaming = false, isRecording = hasActiveRecordingWork())) {
+        if (RecordingPolicy.shouldFinishSession(
+                isStreaming = false,
+                isRecording = hasActiveRecordingWork() || pendingRecordingPreparation,
+            ) && !pendingStreamPreparation
+        ) {
             finishSession()
         } else {
             updateNotification(activeNotificationText())
@@ -1334,6 +1377,9 @@ class ScreenCaptureService : Service() {
         closeScreenSource()
         clearMediaProjection()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isForegroundService = false
+        pendingStreamPreparation = false
+        pendingRecordingPreparation = false
         previewSurface = null
         preparedPreview = null
         sessionPrepared = false
@@ -1349,12 +1395,12 @@ class ScreenCaptureService : Service() {
 
     /**
      * Handles completion of every output on [pipeline]. Keeps the pipeline running
-     * when a local recording is active; otherwise releases the entire session.
+     * when a local recording or pending preparation is active; otherwise releases the session.
      */
     @Synchronized
     private fun finishStreamAttemptIfCurrent(pipeline: OutputSessionTracker.Pipeline) {
         if (!outputs.isCurrent(pipeline)) return
-        if (hasActiveRecordingWork()) {
+        if (hasActiveRecordingWork() || pendingRecordingPreparation || pendingStreamPreparation) {
             stopStreamOnly()
         } else {
             finishSession()
@@ -1377,14 +1423,22 @@ class ScreenCaptureService : Service() {
     /** Whether either RTMP streaming or local recording is currently running. */
     fun isSessionActive(): Boolean = isStreaming() || isRecording()
 
-    /** Releases preparation resources when startup fails before RTMP begins. */
+    /** Releases preparation resources when stream startup fails before RTMP begins. */
     @Synchronized
     fun abortPreparation() {
-        if (hasActiveRecordingWork()) {
+        pendingStreamPreparation = false
+        if (hasActiveRecordingWork() || pendingRecordingPreparation) {
             stopStreamOnly()
         } else {
             finishSession()
         }
+    }
+
+    /** Releases standalone service preparation when recording startup fails or cancels. */
+    @Synchronized
+    fun abortRecordingPreparation() {
+        pendingRecordingPreparation = false
+        finishSessionIfIdleAndNotPreviewing()
     }
 
     private fun initializeStream(count: Int) {
@@ -1518,6 +1572,7 @@ class ScreenCaptureService : Service() {
             notification,
             foregroundServiceType,
         )
+        isForegroundService = true
     }
 
     private fun updateNotification(text: String) {
