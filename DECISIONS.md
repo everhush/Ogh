@@ -568,11 +568,29 @@ safely with `MultiStream` directly.
   shows current-install entries after reinstall), or legacy `Movies/Ogh` on
   API 24–28 (`WRITE_EXTERNAL_STORAGE` `maxSdkVersion="28"` and scoped
   `FileProvider` for safe playback).
+- Compute adaptive dimensions for recording at preparation time via
+  `RecordingResolutionPlanner` and `RecordingResolutionResolver` (bounded by
+  **Recording max quality**, current Activity window or display bounds for
+  Screen, supported `Camera2` sizes for Camera, and hardware `video/avc`
+  `VideoCapabilities`, without upscaling), and wrap `Camera2Source` in
+  `AdaptiveCameraSource` so live **Screen → Camera** switches on portrait or
+  non-standard window canvases remain supported. Do not pass separate
+  `recordWidth`/`recordHeight` into `StreamBase.prepareVideo`, which rejects
+  differing aspect ratios and spins up a second `videoEncoderRecord`. Instead,
+  when **Live → Record** resolves dimensions differing from the active stream
+  canvas, `ReusableScreenSource` captures the single `VirtualDisplay` at natural
+  display dimensions and renders to both the stream texture and a secondary
+  H.264 `VideoEncoder` surface (or `GlStreamInterface.addMultiPreviewSurface` for
+  camera sources and the Hide Video pause slate), while `FdAwareRecordController`
+  gates primary video frames and rebases shared-audio and secondary-video PTS
+  without mutating RTMP buffers.
 
 ### Consequences
 
-Single-encoder efficiency is preserved across concurrent stream + record
+Single-capture efficiency is preserved across concurrent stream + record
 sessions and **Stop → Go Live** / retry cycles during an active recording, no
 broad media permissions (`READ_MEDIA_VIDEO`, `MANAGE_EXTERNAL_STORAGE`) are
-added, and interrupted or temporarily unpublishable recordings recover cleanly
-on next startup or foreground retry without losing data or blocking capture.
+added, recordings adapt to phone, tablet, and desktop window sizes in both
+startup orders without altering live-stream resolution, and interrupted or
+temporarily unpublishable recordings recover cleanly on next startup or
+foreground retry without losing data or blocking capture.

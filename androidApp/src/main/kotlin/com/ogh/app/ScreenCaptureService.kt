@@ -8,6 +8,8 @@ import android.content.Intent
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.media.MediaCodec
+import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
@@ -27,21 +29,26 @@ import com.pedro.encoder.input.sources.audio.MicrophoneSource
 import com.pedro.encoder.input.sources.audio.MixAudioSource
 import com.pedro.encoder.input.sources.audio.NoAudioSource
 import com.pedro.encoder.input.sources.video.NoVideoSource
-import com.pedro.encoder.input.sources.video.Camera2Source
 import com.pedro.encoder.input.sources.video.VideoSource as EncoderVideoSource
 import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.encoder.utils.gl.AspectRatioMode
 import com.pedro.encoder.utils.gl.TranslateTo
+import com.pedro.encoder.video.FormatVideoEncoder
+import com.pedro.encoder.video.GetVideoData
+import com.pedro.encoder.video.VideoEncoder
 import com.pedro.library.base.recording.RecordController
+import com.pedro.library.view.preview.MultiPreviewConfig
 import com.ogh.shared.domain.AudioConfig
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.RecordingPolicy
 import com.ogh.shared.domain.RecordingState
 import com.ogh.shared.domain.VideoConfig
+import com.ogh.shared.domain.VideoDimensions
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
+import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -218,6 +225,9 @@ class ScreenCaptureService : Service() {
     private var pendingRecordingPreparation = false
     private var previewSurface: Surface? = null
     private var preparedPreview: PreviewConfiguration? = null
+    private var secondaryRecordingEncoder: VideoEncoder? = null
+    private var secondaryRecordingSurface: Surface? = null
+    private var secondaryRecordingDimensions: VideoDimensions? = null
 
     inner class LocalBinder : Binder()
 
@@ -317,6 +327,9 @@ class ScreenCaptureService : Service() {
         if (::physicalOrientationTracker.isInitialized) physicalOrientationTracker.stop()
 
         if (detached != null || hasPendingFinalization) {
+            val secondaryEncoder = secondaryRecordingEncoder
+            val secondarySurface = secondaryRecordingSurface
+            clearSecondaryRecordingSinkState()
             // Avoid blocking the main thread in AsyncBaseRecordController.stopRecord();
             // stop RTMP/preview now and let the background worker finish stopping/releasing.
             stopStream()
@@ -343,6 +356,9 @@ class ScreenCaptureService : Service() {
                             runCatching { streamForDestroy.stopRecord() }
                         }
                     } finally {
+                        runCatching { secondaryEncoder?.stop() }
+                        runCatching { secondarySurface?.release() }
+                        controllerForDestroy.endSecondaryVideoRecording()
                         controllerForDestroy.clearStopPending()
                     }
                 }
@@ -363,6 +379,7 @@ class ScreenCaptureService : Service() {
     }
 
     private fun releasePipeline() {
+        releaseSecondaryRecordingEncoderSynchronously()
         stopStream()
         if (::multiStream.isInitialized && multiStream.isOnPreview) {
             runCatching { multiStream.stopPreview() }
@@ -542,18 +559,25 @@ class ScreenCaptureService : Service() {
         applyCameraOrientation()
     }
 
-    private fun VideoSettings.previewConfiguration() = PreviewConfiguration(
+    private fun VideoSettings.previewConfiguration(
+        dimensions: VideoDimensions = VideoDimensions(resolution.width, resolution.height),
+    ) = PreviewConfiguration(
         source = source,
-        width = resolution.width,
-        height = resolution.height,
+        width = dimensions.width,
+        height = dimensions.height,
         fps = fps,
         bitrate = bitrate,
     )
 
-    private fun applyVideoSettings(videoSettings: VideoSettings) {
+    private fun applyVideoSettings(
+        videoSettings: VideoSettings,
+        resolvedDimensions: VideoDimensions? = null,
+    ) {
+        val targetWidth = resolvedDimensions?.width ?: videoSettings.resolution.width
+        val targetHeight = resolvedDimensions?.height ?: videoSettings.resolution.height
         videoConfig = VideoConfig(
-            width = videoSettings.resolution.width,
-            height = videoSettings.resolution.height,
+            width = targetWidth,
+            height = targetHeight,
             fps = videoSettings.fps,
             bitrate = videoSettings.bitrate,
         )
@@ -561,8 +585,12 @@ class ScreenCaptureService : Service() {
         pauseImageUri = videoSettings.pauseImageUri
     }
 
-    private fun applySettings(videoSettings: VideoSettings, audioSettings: AudioSettings) {
-        applyVideoSettings(videoSettings)
+    private fun applySettings(
+        videoSettings: VideoSettings,
+        audioSettings: AudioSettings,
+        resolvedDimensions: VideoDimensions? = null,
+    ) {
+        applyVideoSettings(videoSettings, resolvedDimensions)
         this.audioConfig = AudioConfig(
             sampleRate = audioSettings.sampleRate,
             isStereo = audioSettings.stereo,
@@ -570,7 +598,10 @@ class ScreenCaptureService : Service() {
         )
         this.micEnabled = audioSettings.enableMicrophone
         this.systemAudioEnabled = audioSettings.enableSystemAudio
-        Log.i(TAG, "Settings applied: ${videoSettings.resolution.label} ${videoSettings.fps}fps, mic=$micEnabled, sysAudio=$systemAudioEnabled")
+        Log.i(
+            TAG,
+            "Settings applied: ${videoConfig.width}x${videoConfig.height} ${videoSettings.fps}fps, mic=$micEnabled, sysAudio=$systemAudioEnabled",
+        )
     }
 
     /**
@@ -584,6 +615,7 @@ class ScreenCaptureService : Service() {
      *
      * @param resultCode The result code from the permission activity.
      * @param data The intent data from the permission activity.
+     * @param resolvedDimensions Optional adaptive encoder dimensions (used for local recording).
      * @return true if the stream was successfully prepared.
      */
     @Synchronized
@@ -592,6 +624,7 @@ class ScreenCaptureService : Service() {
         data: Intent?,
         videoSettings: VideoSettings,
         audioSettings: AudioSettings,
+        resolvedDimensions: VideoDimensions? = null,
     ): Boolean {
         // When a local recording is already running, reuse its active sources and encoder.
         if (isRecording()) {
@@ -599,9 +632,13 @@ class ScreenCaptureService : Service() {
             return true
         }
         sessionPrepared = false
+        val targetDimensions = resolvedDimensions ?: VideoDimensions(
+            videoSettings.resolution.width,
+            videoSettings.resolution.height,
+        )
         val canReusePreview = multiStream.isOnPreview &&
-            preparedPreview == videoSettings.previewConfiguration()
-        applySettings(videoSettings, audioSettings)
+            preparedPreview == videoSettings.previewConfiguration(targetDimensions)
+        applySettings(videoSettings, audioSettings, targetDimensions)
         applyCameraOrientation()
         val needsProjection = selectedVideoSource == VideoSource.SCREEN ||
             (systemAudioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
@@ -678,8 +715,9 @@ class ScreenCaptureService : Service() {
             VideoSource.SCREEN -> reusableScreenSource(
                 requireNotNull(projection) { "Screen capture permission is missing" },
             )
-            VideoSource.BACK_CAMERA -> Camera2Source(applicationContext)
-            VideoSource.FRONT_CAMERA -> Camera2Source(applicationContext).apply { switchCamera() }
+            VideoSource.BACK_CAMERA,
+            VideoSource.FRONT_CAMERA,
+            -> AdaptiveCameraSource(applicationContext, source)
         }
 
     private fun reusableScreenSource(projection: MediaProjection): ReusableScreenSource {
@@ -839,13 +877,17 @@ class ScreenCaptureService : Service() {
             }
             multiStream.getGlInterface().setFilter(pauseFilter)
             filterApplied = true
-            multiStream.requestKeyframe()
             videoPaused = true
+            refreshSecondaryRecordingSink()
+            multiStream.requestKeyframe()
+            secondaryRecordingEncoder?.requestKeyframe()
             updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to display pause image", error)
+            videoPaused = false
             if (filterApplied) multiStream.getGlInterface().clearFilters()
+            refreshSecondaryRecordingSink()
             false
         }
     }
@@ -857,8 +899,10 @@ class ScreenCaptureService : Service() {
         return runCatching {
             multiStream.getGlInterface().clearFilters()
             applyCameraOrientation()
-            multiStream.requestKeyframe()
             videoPaused = false
+            refreshSecondaryRecordingSink()
+            multiStream.requestKeyframe()
+            secondaryRecordingEncoder?.requestKeyframe()
             updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
@@ -910,6 +954,7 @@ class ScreenCaptureService : Service() {
         videoSettings: VideoSettings,
         audioSettings: AudioSettings,
         enabledDestinationCount: Int,
+        windowBounds: VideoDimensions? = null,
     ): String? {
         pendingRecordingPreparation = false
         if (hasActiveRecordingWork()) {
@@ -918,18 +963,29 @@ class ScreenCaptureService : Service() {
         }
 
         val alreadyStreaming = isStreaming()
+        val resolvedDimensions = RecordingResolutionResolver.resolveForRecording(
+            context = applicationContext,
+            videoSettings = if (alreadyStreaming) {
+                videoSettings.copy(source = selectedVideoSource)
+            } else {
+                videoSettings
+            },
+            windowBounds = windowBounds,
+        )
         if (!alreadyStreaming) {
             val targetCount = enabledDestinationCount.coerceAtLeast(1)
             if (!configureDestinations(targetCount)) {
                 finalizeDetachedHandleInBackground(handle)
                 return "Could not prepare recording pipeline"
             }
-            if (!prepareStream(resultCode, data, videoSettings, audioSettings)) {
+            if (!prepareStream(resultCode, data, videoSettings, audioSettings, resolvedDimensions)) {
                 finalizeDetachedHandleInBackground(handle)
                 if (!pendingStreamPreparation) finishSession()
                 return "Failed to prepare capture source"
             }
         }
+        val needsSecondaryEncoder = alreadyStreaming &&
+            resolvedDimensions != VideoDimensions(videoConfig.width, videoConfig.height)
 
         val hasAudio = if (alreadyStreaming) {
             micEnabled || (systemAudioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
@@ -996,8 +1052,24 @@ class ScreenCaptureService : Service() {
         return try {
             recordController.setPendingFileDescriptor(handle.fileDescriptor)
             recordController.setOnFirstSampleWritten { markHandleMuxedIfCurrent(handle) }
-            multiStream.startRecord(handle.filePath, tracks, listener)
-            multiStream.requestKeyframe()
+            if (needsSecondaryEncoder) {
+                val encoder = prepareSecondaryRecordingEncoder(resolvedDimensions)
+                val inputSurface = requireNotNull(encoder.inputSurface) {
+                    "Secondary recording encoder surface missing"
+                }
+                secondaryRecordingEncoder = encoder
+                secondaryRecordingSurface = inputSurface
+                secondaryRecordingDimensions = resolvedDimensions
+                recordController.beginSecondaryVideoRecording()
+                multiStream.startRecord(handle.filePath, tracks, listener)
+                attachSecondaryRecordingSink(inputSurface, resolvedDimensions)
+                encoder.start()
+                multiStream.requestKeyframe()
+                encoder.requestKeyframe()
+            } else {
+                multiStream.startRecord(handle.filePath, tracks, listener)
+                multiStream.requestKeyframe()
+            }
             projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
             projectionCallbackHandler.postDelayed(storageCheckRunnable, STORAGE_CHECK_INTERVAL_MS)
             updateNotification(activeNotificationText())
@@ -1005,6 +1077,7 @@ class ScreenCaptureService : Service() {
             null
         } catch (error: Throwable) {
             Log.e(TAG, "Failed to start local recording", error)
+            releaseSecondaryRecordingEncoderSynchronously()
             recordController.setPendingFileDescriptor(null)
             recordController.setOnFirstSampleWritten(null)
             synchronized(recordingHandleLock) {
@@ -1065,6 +1138,9 @@ class ScreenCaptureService : Service() {
         projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
         val streamForStop = if (::multiStream.isInitialized) multiStream else null
         val controllerForStop = recordController
+        val secondaryEncoder = secondaryRecordingEncoder
+        val secondarySurface = secondaryRecordingSurface
+        clearSecondaryRecordingSinkState()
         // AsyncBaseRecordController.stopRecord() calls runBlocking { muxerJob.join() } and
         // MediaMuxer.stop()/release(), while BitrateManager dispatches to Dispatchers.Main.
         // Always stop the muxer off the main thread to avoid UI stalls and Main deadlocks.
@@ -1095,7 +1171,11 @@ class ScreenCaptureService : Service() {
                             runCatching { streamForStop.stopRecord() }
                         }
                     } finally {
+                        runCatching { secondaryEncoder?.stop() }
+                        runCatching { secondarySurface?.release() }
+                        controllerForStop.endSecondaryVideoRecording()
                         controllerForStop.clearStopPending()
+                        projectionCallbackHandler.post { releaseCaptureHardwareIfIdle() }
                     }
                 }
                 val result = LocalRecordingCoordinator.finalizeAndRecordFailure(applicationContext, handle)
@@ -1104,7 +1184,11 @@ class ScreenCaptureService : Service() {
                     onRecordingFinalized(result, reason, isError, lowStorage)
                 }
             } catch (error: Throwable) {
+                runCatching { secondaryEncoder?.stop() }
+                runCatching { secondarySurface?.release() }
+                controllerForStop.endSecondaryVideoRecording()
                 controllerForStop.clearStopPending()
+                projectionCallbackHandler.post { releaseCaptureHardwareIfIdle() }
                 Log.e(TAG, "Unexpected error stopping local recording", error)
                 val fallback = FinalizeResult.PublicationFailed(
                     handle.copy(descriptor = null),
@@ -1180,6 +1264,28 @@ class ScreenCaptureService : Service() {
         ) {
             finishSession()
         } else {
+            updateNotification(activeNotificationText())
+        }
+    }
+
+    @Synchronized
+    private fun releaseCaptureHardwareIfIdle() {
+        if (!isStreaming() &&
+            !isRecording() &&
+            !pendingStreamPreparation &&
+            !pendingRecordingPreparation &&
+            (sessionPrepared || mediaProjection != null)
+        ) {
+            stopStream()
+            if (multiStream.isOnPreview) runCatching { multiStream.stopPreview() }
+            multiStream.release()
+            closeScreenSource()
+            clearMediaProjection()
+            previewSurface = null
+            preparedPreview = null
+            sessionPrepared = false
+            videoPaused = false
+            initializeStream()
             updateNotification(activeNotificationText())
         }
     }
@@ -1376,6 +1482,7 @@ class ScreenCaptureService : Service() {
                 )
             }
 
+            detachSecondaryRecordingSink()
             selectedVideoSource = source
             multiStream.changeVideoSource(createVideoSource(source, mediaProjection))
             multiStream.requestKeyframe()
@@ -1383,6 +1490,8 @@ class ScreenCaptureService : Service() {
             multiStream.getGlInterface().setAspectRatioMode(
                 if (source.usesCamera) AspectRatioMode.Fill else AspectRatioMode.Adjust,
             )
+            refreshSecondaryRecordingSink()
+            secondaryRecordingEncoder?.requestKeyframe()
             startForegroundNotification(
                 usesMediaProjection = mediaProjection != null,
                 usesCamera = source.usesCamera,
@@ -1393,6 +1502,7 @@ class ScreenCaptureService : Service() {
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to switch video source", error)
+            detachSecondaryRecordingSink()
             selectedVideoSource = previousSource
             if (createdProjection != null && previousProjection == null) {
                 closeScreenSource()
@@ -1407,6 +1517,8 @@ class ScreenCaptureService : Service() {
                 Log.e(TAG, "Failed to restore the previous video source", rollbackError)
             }
             applyCameraOrientation()
+            refreshSecondaryRecordingSink()
+            secondaryRecordingEncoder?.requestKeyframe()
             startForegroundNotification(
                 usesMediaProjection = previousProjection != null,
                 usesCamera = previousSource.usesCamera,
@@ -1420,6 +1532,7 @@ class ScreenCaptureService : Service() {
     /** Ends a session and releases projection/audio data while keeping a bound preview host usable. */
     @Synchronized
     fun finishSession() {
+        releaseSecondaryRecordingEncoderSynchronously()
         stopStream()
         if (multiStream.isOnPreview) runCatching { multiStream.stopPreview() }
         multiStream.release()
@@ -1542,7 +1655,104 @@ class ScreenCaptureService : Service() {
     private fun onPhysicalOrientationChanged(orientation: PhysicalOrientation) {
         if (!::multiStream.isInitialized || !selectedVideoSource.usesCamera) return
         applyCameraOrientation(orientation)
+        val surface = secondaryRecordingSurface
+        val dimensions = secondaryRecordingDimensions
+        if (surface != null && dimensions != null && !videoPaused) {
+            runCatching {
+                multiStream.getGlInterface().updateMultiPreviewConfig(
+                    surface,
+                    secondaryPreviewConfig(dimensions),
+                )
+            }
+        }
     }
+
+    private fun prepareSecondaryRecordingEncoder(dimensions: VideoDimensions): VideoEncoder {
+        val encoder = VideoEncoder(
+            object : GetVideoData {
+                override fun onVideoInfo(sps: ByteBuffer, pps: ByteBuffer?, vps: ByteBuffer?) = Unit
+
+                override fun getVideoData(videoBuffer: ByteBuffer, info: MediaCodec.BufferInfo) {
+                    recordController.recordSecondaryVideo(videoBuffer, info)
+                }
+
+                override fun onVideoFormat(mediaFormat: MediaFormat) {
+                    recordController.setSecondaryVideoFormat(mediaFormat)
+                }
+            },
+        )
+        val prepared = encoder.prepareVideoEncoder(
+            dimensions.width,
+            dimensions.height,
+            videoConfig.fps,
+            videoConfig.bitrate,
+            0,
+            2,
+            FormatVideoEncoder.SURFACE,
+        )
+        check(prepared) {
+            "Failed to prepare adaptive recording encoder (${dimensions.width}x${dimensions.height})"
+        }
+        return encoder
+    }
+
+    private fun attachSecondaryRecordingSink(surface: Surface, dimensions: VideoDimensions) {
+        if (!surface.isValid) return
+        if (!videoPaused && selectedVideoSource == VideoSource.SCREEN) {
+            if (::multiStream.isInitialized) {
+                runCatching { multiStream.getGlInterface().removeMultiPreviewSurface(surface) }
+            }
+            screenSource?.attachSecondarySurface(surface, dimensions.width, dimensions.height)
+        } else {
+            screenSource?.detachSecondarySurface(surface)
+            if (::multiStream.isInitialized) {
+                val gl = multiStream.getGlInterface()
+                val config = secondaryPreviewConfig(dimensions)
+                if (gl.hasMultiPreviewSurface(surface)) {
+                    gl.updateMultiPreviewConfig(surface, config)
+                } else {
+                    gl.addMultiPreviewSurface(surface, config)
+                }
+            }
+        }
+    }
+
+    private fun refreshSecondaryRecordingSink() {
+        val surface = secondaryRecordingSurface ?: return
+        val dimensions = secondaryRecordingDimensions ?: return
+        attachSecondaryRecordingSink(surface, dimensions)
+    }
+
+    private fun detachSecondaryRecordingSink() {
+        val surface = secondaryRecordingSurface ?: return
+        screenSource?.detachSecondarySurface(surface)
+        if (::multiStream.isInitialized) {
+            runCatching { multiStream.getGlInterface().removeMultiPreviewSurface(surface) }
+        }
+    }
+
+    private fun clearSecondaryRecordingSinkState() {
+        detachSecondaryRecordingSink()
+        secondaryRecordingEncoder = null
+        secondaryRecordingSurface = null
+        secondaryRecordingDimensions = null
+    }
+
+    private fun releaseSecondaryRecordingEncoderSynchronously() {
+        val encoder = secondaryRecordingEncoder
+        val surface = secondaryRecordingSurface
+        clearSecondaryRecordingSinkState()
+        runCatching { encoder?.stop() }
+        runCatching { surface?.release() }
+        recordController.endSecondaryVideoRecording()
+    }
+
+    private fun secondaryPreviewConfig(dimensions: VideoDimensions) = MultiPreviewConfig(
+        width = dimensions.width,
+        height = dimensions.height,
+        aspectRatioMode = AspectRatioMode.Adjust,
+        isPortrait = isPortraitSurface(dimensions.width, dimensions.height),
+    )
 
     private fun applyCameraOrientation(
         orientation: PhysicalOrientation = physicalOrientationTracker.current,

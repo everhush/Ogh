@@ -37,6 +37,7 @@ import org.junit.runners.model.Statement
  */
 class OghTestRule(
     grantRecordAudio: Boolean = false,
+    grantLegacyStorage: Boolean = false,
 ) : TestRule {
 
     internal lateinit var driver: OghDeviceDriver
@@ -46,6 +47,9 @@ class OghTestRule(
     private val permissionRule: GrantPermissionRule = buildList {
         add(Manifest.permission.CAMERA)
         if (grantRecordAudio) add(Manifest.permission.RECORD_AUDIO)
+        if (grantLegacyStorage && Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             add(Manifest.permission.POST_NOTIFICATIONS)
         }
@@ -218,12 +222,19 @@ internal class OghDeviceDriver {
     private fun hasActiveUi(): Boolean =
         hasText("Preparing…") || hasText("Stop") || hasText("Hide Video")
 
+    fun isButtonEnabled(text: String): Boolean {
+        val button = device.findObject(By.clickable(true).hasDescendant(By.text(text)))
+            ?: findObject(text)
+            ?: return false
+        return runCatching { button.isEnabled }.getOrDefault(false)
+    }
+
     fun startRecording(timeoutMs: Long = 30_000) {
         var clicked = false
         val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (System.nanoTime() < deadline) {
             if (clicked && isServiceRecording() && hasText("Stop Rec")) return
-            if (!clicked && hasText("Record")) {
+            if (hasText("Record")) {
                 if (runCatching { clickText("Record", timeoutMs = 2_000) }.isSuccess) clicked = true
             }
             repeat(8) {

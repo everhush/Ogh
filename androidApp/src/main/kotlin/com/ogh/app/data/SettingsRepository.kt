@@ -55,6 +55,7 @@ internal object SettingsJsonCodec {
         put("video", JSONObject().apply {
             put("source", settings.videoSettings.source.name)
             put("resolution", settings.videoSettings.resolution.name)
+            put("recordingMaxQuality", settings.videoSettings.recordingMaxQuality.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
             put("lockOrientation", settings.videoSettings.lockOrientation)
@@ -90,6 +91,10 @@ internal object SettingsJsonCodec {
                 resolution = enumValue(
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,
+                ),
+                recordingMaxQuality = enumValue(
+                    video?.optString("recordingMaxQuality"),
+                    defaults.videoSettings.recordingMaxQuality,
                 ),
                 fps = video?.optInt("fps", defaults.videoSettings.fps)
                     ?: defaults.videoSettings.fps,

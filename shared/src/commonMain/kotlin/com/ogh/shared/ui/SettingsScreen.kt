@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.LatencyMode
 import com.ogh.shared.domain.PrivacyStatus
+import com.ogh.shared.domain.RecordingResolutionPlanner
 import com.ogh.shared.domain.Resolution
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
@@ -171,6 +172,12 @@ fun SettingsScreen(
                     },
                 )
                 HorizontalDivider(color = OghColors.Outline)
+                RecordingQualitySetting(
+                    current = videoSettings.recordingMaxQuality,
+                    onChanged = {
+                        onVideoSettingsChanged(videoSettings.copy(recordingMaxQuality = it))
+                    },
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Recording folder", style = MaterialTheme.typography.bodyMedium)
                     Text(
@@ -426,6 +433,24 @@ private fun ResolutionSetting(current: Resolution, onChanged: (Resolution) -> Un
         optionLabel = Resolution::label,
         onSelected = onChanged,
     )
+}
+
+@Composable
+private fun RecordingQualitySetting(current: Resolution, onChanged: (Resolution) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PresetDropdown(
+            label = "Recording Max Quality",
+            selected = current,
+            options = Resolution.entries,
+            optionLabel = RecordingResolutionPlanner::formatQualityCapLabel,
+            onSelected = onChanged,
+        )
+        Text(
+            text = "Adapts to your device screen or window size without upscaling.",
+            style = MaterialTheme.typography.bodySmall,
+            color = OghColors.OnSurfaceMuted,
+        )
+    }
 }
 
 @Composable

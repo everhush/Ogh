@@ -11,6 +11,7 @@ class AppSettingsTest {
     fun defaultVideoSettings() {
         val settings = VideoSettings()
         assertEquals(Resolution.HD_720, settings.resolution)
+        assertEquals(Resolution.FHD_1080, settings.recordingMaxQuality)
         assertEquals(30, settings.fps)
         assertEquals(2_500_000, settings.bitrate)
         assertTrue(settings.lockOrientation)

@@ -200,20 +200,27 @@ screen until a destination exists and is not reachable during a session.
 | Setting | Values/default |
 |---|---|
 | Resolution | 360p, 480p, 540p, 720p, 1080p, 1440p, 2160p; 720p default |
+| Recording max quality | Up to 360p, Up to 480p, Up to 540p, Up to 720p, Up to 1080p, Up to 1440p, Up to 2160p (4K); Up to 1080p default |
 | Frame rate | 15, 24, 25, 30, 50, 60 fps; 30 default |
 | Bitrate | 0.8, 1.5, 2.5, 4.5, 6, 8, 12, 20, 35 Mbps; 2.5 Mbps default |
 | Lock orientation | enabled by default; keeps only the app interface in portrait throughout its lifecycle |
 | Keep screen awake | enabled by default |
 | Pause image | bundled Ogh logo by default or a local document URI |
 
-Resolution, frame rate, and bitrate use compact dropdowns. High-end presets
-remain subject to the selected camera, hardware encoder, and destination; an
-unsupported preparation fails visibly without starting a partial session.
+Resolution, recording max quality, frame rate, and bitrate use compact dropdowns.
+High-end presets remain subject to the selected camera, hardware encoder, and
+destination; an unsupported preparation fails visibly without starting a
+partial session.
 
-Resolution labels use the conventional short edge. For a camera session, Ogh
-samples physical orientation when preparation begins: landscape uses the listed
-width×height, while portrait swaps it. The encoded canvas remains fixed until
-the session ends because changing H.264 geometry requires encoder preparation.
+Resolution labels use the conventional short edge and control live RTMP
+streaming without changing when **Recording max quality** changes. For a
+camera live stream, Ogh samples physical orientation when preparation begins:
+landscape uses the listed width×height, while portrait swaps it. The encoded
+canvas remains fixed until the session ends because changing H.264 geometry
+requires encoder preparation. For local recording, **Recording max
+quality** caps adaptive dimensions computed from the active window/display size
+(screen source) or supported camera outputs (camera source) and hardware H.264
+encoder capabilities without upscaling above the available source.
 
 Camera source means a full-frame camera broadcast. Ogh does not composite a
 camera over a screen capture. Camera transforms use cached physical cardinal
@@ -279,11 +286,26 @@ through `OghMultiRtmpStream` and `FdAwareRecordController`.
 Stream state and `RecordingState` (`IDLE`, `PREPARING`, `STARTING`,
 `RECORDING`, `SAVING`, `STOPPED`, `ERROR`) are tracked independently:
 
-- **Live first, then Record:** starts writing MP4 from the running encoder and
-  sources while RTMP outputs stay connected.
+- **Live first, then Record:** starts writing MP4 while RTMP outputs stay
+  connected. When adaptive recording dimensions (`RecordingResolutionResolver`)
+  match the active stream encoder canvas, the running encoder is reused; when
+  they differ (for example, portrait screen capture or a higher **Recording max
+  quality** than the active live stream), `ScreenCaptureService` attaches a
+  secondary H.264 `VideoEncoder` fed by the un-letterboxed single capture source
+  (`ReusableScreenSource` at natural display dimensions when unpaused and on
+  Screen, or `GlStreamInterface` multi-preview when on Camera or paused with
+  the pause slate) and shares the running `AudioEncoder` with PTS rebasing in
+  `FdAwareRecordController`.
 - **Record first, then Go Live:** starts RTMP outputs on the existing encoder,
   sources, and MediaProjection grant (when already held) while recording
   continues uninterrupted.
+- **Adaptive recording dimensions:** `RecordingResolutionResolver` and
+  `RecordingResolutionPlanner` select the largest H.264-supported dimensions
+  fitting **Recording max quality** that match the current Activity window or
+  display aspect ratio (for Screen) or supported `Camera2` sizes (for Camera)
+  without upscaling beyond the source. `AdaptiveCameraSource` ensures live
+  **Screen → Camera** switches on portrait or non-standard window canvases fall
+  back cleanly to the closest supported sensor resolution.
 - **Stop either independently:** stopping RTMP (or all RTMP outputs ending)
   ends only the stream attempt while recording continues; stopping recording
   finalizes the MP4 off the main thread while RTMP continues.
@@ -631,8 +653,9 @@ the user's token and no secret.
 
 - stateless Compose Multiplatform screens, navigation identifiers, the dark
   theme, provider/destination color parsing, and the gradient in-app brand mark;
-- `AppSettings`, `VideoSettings`, `AudioSettings`, `VideoSource`, and
-  `Resolution`;
+- `AppSettings`, `VideoSettings`, `AudioSettings`, `VideoSource`,
+  `Resolution`, `VideoDimensions`, `EncoderVideoCapabilities`, and
+  `RecordingResolutionPlanner`;
 - `Destination` and `DestinationType`;
 - `DestinationRepository` for observable, platform-free collection behavior;
 - `StreamEndpointPlanner` for enabled manual/provider endpoint selection;
@@ -688,6 +711,8 @@ also requests revocation.
 │       │   ├── MainActivity.kt
 │       │   ├── ScreenCaptureService.kt
 │       │   ├── OghMultiRtmpStream.kt
+│       │   ├── AdaptiveCameraSource.kt
+│       │   ├── RecordingResolutionResolver.kt
 │       │   ├── FdAwareRecordController.kt
 │       │   ├── LocalRecordingCoordinator.kt
 │       │   ├── LocalRecordingStorage.kt
@@ -852,8 +877,9 @@ A production-ready change preserves all applicable statements below:
 - Twitch device authorization opens the provider-supplied verification page.
 - Destination CRUD validates and persists manual secrets encrypted.
 - Connected providers appear as one independently toggleable destination.
-- New installations default to screen, 720p30/2.5 Mbps, microphone and system
-  audio enabled, orientation lock, keep-awake, and the Ogh pause logo.
+- New installations default to screen, 720p30/2.5 Mbps live streaming,
+  Up to 1080p adaptive local recording, microphone and system audio enabled,
+  orientation lock, keep-awake, and the Ogh pause logo.
 - Preview source selection and Settings stream details persist in the same
   settings snapshot.
 - Preview audio selection persists, uses two control rows in portrait, and fits

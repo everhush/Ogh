@@ -1027,6 +1027,67 @@ class StreamViewModelTest {
         assertEquals("Failed to start recording service", vm.recordingStatusMessage.value)
         assertTrue(vm.beginRecordingPreparing())
     }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun beginRecordingPreparing_rejectsWhileRecordingFolderSaveIsInFlight() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            val store = DelayedFirstSaveStore()
+            val vm = StreamViewModel(store)
+            advanceUntilIdle()
+
+            val saveJob = launch {
+                assertTrue(vm.updateRecordingFolderUri("content://tree/pending"))
+            }
+            runCurrent()
+
+            assertNotNull(vm.validateForRecording())
+            assertFalse(vm.beginRecordingPreparing())
+
+            advanceTimeBy(150L)
+            saveJob.join()
+
+            assertNull(vm.validateForRecording())
+            assertTrue(vm.beginRecordingPreparing())
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun recordingStopAndError_preserveVideoPausedWhileGoLiveIsPreparing() {
+        val vm = StreamViewModel(monotonicTimeMs = { 2_000L })
+        vm.syncFromService(
+            ScreenCaptureService.SessionSnapshot(
+                isStreaming = true,
+                isRecording = true,
+                recordingState = RecordingState.RECORDING,
+                recordingStartedElapsedMs = 1_000L,
+                recordingStatusMessage = null,
+                recordingHasAudioTrack = false,
+                isVideoPaused = true,
+                selectedVideoSource = VideoSource.SCREEN,
+                micEnabled = false,
+                systemAudioEnabled = false,
+                streamStartedElapsedMs = 500L,
+            ),
+        )
+
+        vm.onConnectionStarted("rtmps://example.com/live")
+        assertEquals(StreamState.PREPARING, vm.streamState.value)
+
+        vm.onRecordingStopped(saved = true, message = "Saved")
+        assertTrue(vm.isVideoPaused.value)
+
+        vm.onRecordingError("Storage warning", partialSaved = true)
+        assertTrue(vm.isVideoPaused.value)
+
+        vm.onConnectionSuccess()
+        assertEquals(StreamState.PAUSED, vm.streamState.value)
+        assertTrue(vm.isVideoPaused.value)
+    }
 }
 
 private class DelayedFirstSaveStore : AppSettingsStore {

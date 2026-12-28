@@ -19,6 +19,7 @@ class SettingsJsonCodecTest {
             videoSettings = VideoSettings(
                 source = VideoSource.FRONT_CAMERA,
                 resolution = Resolution.FHD_1080,
+                recordingMaxQuality = Resolution.HD_720,
                 fps = 60,
                 bitrate = 6_000_000,
                 lockOrientation = false,
@@ -45,10 +46,11 @@ class SettingsJsonCodecTest {
     }
 
     @Test
-    fun decode_missingRecordingFolderUri_defaultsToNull() {
+    fun decode_missingRecordingFields_defaultsSafely() {
         val legacyJson = """{"video":{"source":"SCREEN","resolution":"HD_720","fps":30,"bitrate":2500000}}"""
         val decoded = SettingsJsonCodec.decode(legacyJson)
         assertEquals(null, decoded.videoSettings.recordingFolderUri)
+        assertEquals(Resolution.FHD_1080, decoded.videoSettings.recordingMaxQuality)
     }
 
     @Test

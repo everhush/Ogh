@@ -18,11 +18,15 @@ import com.ogh.app.Mp4Validation
 import com.ogh.app.PendingPublicationQueue
 import com.ogh.app.PendingPublicationStore
 import com.ogh.app.RecordingDescriptor
+import com.ogh.app.RecordingResolutionResolver
 import com.ogh.app.RecordingStorageBridge
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.LocalRecordingItem
 import com.ogh.shared.domain.RecordingPolicy
+import com.ogh.shared.domain.Resolution
 import com.ogh.shared.domain.StorageCheck
+import com.ogh.shared.domain.VideoDimensions
+import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -44,7 +48,7 @@ import java.nio.ByteBuffer
 class LocalRecordingEndToEndTest {
 
     @get:Rule
-    val session = OghTestRule(grantRecordAudio = true)
+    val session = OghTestRule(grantRecordAudio = true, grantLegacyStorage = true)
     private val driver get() = session.driver
     private var scenario
         get() = session.scenario
@@ -64,6 +68,7 @@ class LocalRecordingEndToEndTest {
             scenario = driver.launchMainActivity()
             driver.openStreamTab()
 
+            assertFalse("Go Live button should be disabled with zero destinations", driver.isButtonEnabled("Go Live"))
             assertFalse("Go Live should stay disabled with zero destinations", driver.isServiceStreaming())
             driver.startRecording()
             Thread.sleep(2_500)
@@ -78,7 +83,18 @@ class LocalRecordingEndToEndTest {
             assertTrue("Expected a saved MP4 in Recordings library", items.isNotEmpty())
             val saved = items.first()
             assertTrue("Expected non-empty saved file size", saved.sizeBytes > 0L)
-            assertPlayableMp4(saved.contentUri)
+            val expectedDims = RecordingResolutionResolver.resolveForRecording(
+                context = context,
+                videoSettings = VideoSettings(
+                    source = VideoSource.BACK_CAMERA,
+                    recordingMaxQuality = Resolution.FHD_1080,
+                ),
+            )
+            assertPlayableMp4(
+                saved.contentUri,
+                expectedWidth = expectedDims.width,
+                expectedHeight = expectedDims.height,
+            )
 
             assertTrue(LocalRecordingLibrary.deleteRecording(context, saved, folderUri = null))
             createdItems.remove(saved)
@@ -211,6 +227,10 @@ class LocalRecordingEndToEndTest {
                     assertAwait(sinkB.awaitPublish(60_000)) { "Sink B never published: ${sinkB.snapshot()}" }
                     assertAwait(sinkA.awaitVideoFrames(15, 45_000, requireKeyframe = true)) { "No frames on A" }
                     assertAwait(sinkB.awaitVideoFrames(15, 45_000, requireKeyframe = true)) { "No frames on B" }
+                    assertEquals(Resolution.HD_720.width, sinkA.snapshot().sequenceHeader?.width)
+                    assertEquals(Resolution.HD_720.height, sinkA.snapshot().sequenceHeader?.height)
+                    assertEquals(Resolution.HD_720.width, sinkB.snapshot().sequenceHeader?.width)
+                    assertEquals(Resolution.HD_720.height, sinkB.snapshot().sequenceHeader?.height)
 
                     driver.startRecording()
                     val countABefore = sinkA.snapshot().videoFrameCount
@@ -225,14 +245,49 @@ class LocalRecordingEndToEndTest {
                         },
                     ) { "Multi-RTMP streams stalled after starting recording" }
 
+                    // Pause/resume video while live + adaptive secondary recording are both active.
+                    driver.clickText("Hide Video")
+                    assertAwait(
+                        awaitUntil(10_000) { driver.serviceSnapshot()?.isVideoPaused == true },
+                    ) { "Hide Video did not engage during Live -> Record" }
+                    Thread.sleep(800)
+                    driver.clickText("Show Video")
+                    assertAwait(
+                        awaitUntil(10_000) { driver.serviceSnapshot()?.isVideoPaused == false },
+                    ) { "Show Video did not restore during Live -> Record" }
+
                     driver.stopRecording()
                     assertFalse(driver.isServiceRecording())
                     assertTrue("Multi-RTMP fan-out should stay live after Stop Rec", driver.isServiceStreaming())
+                    assertEquals(Resolution.HD_720.width, sinkA.snapshot().sequenceHeader?.width)
+                    assertEquals(Resolution.HD_720.height, sinkA.snapshot().sequenceHeader?.height)
+                    assertEquals(Resolution.HD_720.width, sinkB.snapshot().sequenceHeader?.width)
+                    assertEquals(Resolution.HD_720.height, sinkB.snapshot().sequenceHeader?.height)
 
+                    val countAAfterStop = sinkA.snapshot().videoFrameCount
+                    val countBAfterStop = sinkB.snapshot().videoFrameCount
+                    assertAwait(
+                        awaitUntil(15_000) {
+                            sinkA.snapshot().videoFrameCount > countAAfterStop + 15 &&
+                                sinkB.snapshot().videoFrameCount > countBAfterStop + 15
+                        },
+                    ) { "Multi-RTMP fan-out stalled after Stop Rec" }
+
+                    val expectedRecordingDims = RecordingResolutionResolver.resolveForRecording(
+                        context = context,
+                        videoSettings = VideoSettings(
+                            source = VideoSource.BACK_CAMERA,
+                            recordingMaxQuality = Resolution.FHD_1080,
+                        ),
+                    )
                     val items = loadNewRecordings(beforeIds)
                     createdItems.addAll(items)
                     assertTrue("Expected saved MP4 from Live -> Record", items.isNotEmpty())
-                    assertPlayableMp4(items.first().contentUri)
+                    assertPlayableMp4(
+                        items.first().contentUri,
+                        expectedWidth = expectedRecordingDims.width,
+                        expectedHeight = expectedRecordingDims.height,
+                    )
 
                     driver.stopStream()
                     assertAwait(sinkA.awaitDisconnected(15_000)) { "Sink A stayed open" }
@@ -241,6 +296,74 @@ class LocalRecordingEndToEndTest {
                     createdItems.forEach { item ->
                         runCatching { LocalRecordingLibrary.deleteRecording(context, item, folderUri = null) }
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun liveFirst_thenAdaptiveRecord_stopStreamKeepsRecordingAndAllowsRetryGoLive() {
+        val beforeIds = loadCurrentRecordingIds()
+        val createdItems = mutableListOf<LocalRecordingItem>()
+        LocalRtmpSink(streamKey = "live-first-retry").use { sink ->
+            try {
+                driver.seedSettings(VideoSource.BACK_CAMERA, enableMicrophone = true)
+                driver.seedDestinations(sink)
+                scenario = driver.launchMainActivity()
+
+                driver.startStream()
+                assertAwait(sink.awaitPublish(60_000)) { "Initial Go Live failed: ${sink.snapshot()}" }
+                assertAwait(sink.awaitVideoFrames(15, 45_000, requireKeyframe = true)) { "No initial frames" }
+                assertEquals(Resolution.HD_720.width, sink.snapshot().sequenceHeader?.width)
+                assertEquals(Resolution.HD_720.height, sink.snapshot().sequenceHeader?.height)
+
+                driver.startRecording()
+                Thread.sleep(2_000)
+                assertTrue(driver.isServiceRecording())
+
+                // Stop RTMP while adaptive secondary recording continues.
+                driver.stopStream()
+                assertAwait(sink.awaitDisconnected(15_000)) { "Sink stayed open after Stop" }
+                assertFalse(driver.isServiceStreaming())
+                assertTrue("Adaptive recording must stay alive after Stop", driver.isServiceRecording())
+
+                // Restart RTMP during the active adaptive recording.
+                driver.startStream(requireClick = true)
+                assertAwait(sink.awaitPublish(timeoutMs = 60_000, count = 2)) {
+                    "Retry Go Live during adaptive Live -> Record failed: ${sink.snapshot()}"
+                }
+                val baselineFrames = sink.snapshot().videoFrameCount
+                assertAwait(
+                    sink.awaitVideoFrames(
+                        count = baselineFrames + 15,
+                        timeoutMs = 45_000,
+                        requireKeyframe = true,
+                        fromIndex = baselineFrames,
+                    ),
+                ) { "Retry Go Live produced no fresh frames: ${sink.snapshot()}" }
+
+                driver.stopStream()
+                assertAwait(sink.awaitDisconnected(15_000)) { "Sink stayed open after second Stop" }
+                driver.stopRecording()
+
+                val expectedRecordingDims = RecordingResolutionResolver.resolveForRecording(
+                    context = context,
+                    videoSettings = VideoSettings(
+                        source = VideoSource.BACK_CAMERA,
+                        recordingMaxQuality = Resolution.FHD_1080,
+                    ),
+                )
+                val items = loadNewRecordings(beforeIds)
+                createdItems.addAll(items)
+                assertTrue("Expected saved MP4", items.isNotEmpty())
+                assertPlayableMp4(
+                    items.first().contentUri,
+                    expectedWidth = expectedRecordingDims.width,
+                    expectedHeight = expectedRecordingDims.height,
+                )
+            } finally {
+                createdItems.forEach { item ->
+                    runCatching { LocalRecordingLibrary.deleteRecording(context, item, folderUri = null) }
                 }
             }
         }
@@ -346,6 +469,36 @@ class LocalRecordingEndToEndTest {
         }
     }
 
+    @Test
+    fun recordingResolutionResolver_adaptsPhoneTabletAndDesktopWindowsToRealEncoder() {
+        val (caps, isSupported) = RecordingResolutionResolver.queryAvcEncoderCapabilities()
+        val scenarios = listOf(
+            VideoDimensions(1080, 2400) to Resolution.FHD_1080,
+            VideoDimensions(720, 1600) to Resolution.FHD_1080,
+            VideoDimensions(2560, 1600) to Resolution.FHD_1080,
+            VideoDimensions(1366, 768) to Resolution.FHD_1080,
+            VideoDimensions(800, 600) to Resolution.HD_720,
+        )
+        scenarios.forEach { (windowBounds, qualityCap) ->
+            val resolved = RecordingResolutionResolver.resolveForRecording(
+                context = context,
+                videoSettings = VideoSettings(
+                    source = VideoSource.SCREEN,
+                    recordingMaxQuality = qualityCap,
+                ),
+                windowBounds = windowBounds,
+            )
+            assertTrue("Resolved width ${resolved.width} exceeded window ${windowBounds.width}", resolved.width <= windowBounds.width)
+            assertTrue("Resolved height ${resolved.height} exceeded window ${windowBounds.height}", resolved.height <= windowBounds.height)
+            assertTrue("Resolved width ${resolved.width} must be even", resolved.width % 2 == 0)
+            assertTrue("Resolved height ${resolved.height} must be even", resolved.height % 2 == 0)
+            assertTrue(
+                "Resolved ${resolved.width}x${resolved.height} exceeds encoder bounds $caps",
+                isSupported(resolved.width, resolved.height),
+            )
+        }
+    }
+
     private fun loadCurrentRecordingIds(): Set<String> =
         LocalRecordingLibrary.listRecordings(
             context = context,
@@ -358,7 +511,11 @@ class LocalRecordingEndToEndTest {
             folderUri = null,
         ).filter { it.id !in beforeIds }
 
-    private fun assertPlayableMp4(contentUri: String) {
+    private fun assertPlayableMp4(
+        contentUri: String,
+        expectedWidth: Int? = null,
+        expectedHeight: Int? = null,
+    ) {
         val extractor = MediaExtractor()
         try {
             extractor.setDataSource(context, contentUri.toUri(), null)
@@ -369,14 +526,22 @@ class LocalRecordingEndToEndTest {
                 val mime = format.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("video/") && videoTrackIndex < 0) {
                     videoTrackIndex = i
+                    val width = format.getInteger(MediaFormat.KEY_WIDTH)
+                    val height = format.getInteger(MediaFormat.KEY_HEIGHT)
                     assertTrue(
                         "Invalid video width in $contentUri",
-                        format.getInteger(MediaFormat.KEY_WIDTH) > 0,
+                        width > 0,
                     )
                     assertTrue(
                         "Invalid video height in $contentUri",
-                        format.getInteger(MediaFormat.KEY_HEIGHT) > 0,
+                        height > 0,
                     )
+                    if (expectedWidth != null) {
+                        assertEquals("Unexpected video width in $contentUri", expectedWidth, width)
+                    }
+                    if (expectedHeight != null) {
+                        assertEquals("Unexpected video height in $contentUri", expectedHeight, height)
+                    }
                 } else if (mime.startsWith("audio/") && audioTrackIndex < 0) {
                     audioTrackIndex = i
                     assertTrue(
@@ -412,15 +577,16 @@ class LocalRecordingEndToEndTest {
     }
 
     private fun writeRealBlankAvcMp4(outputFile: File) {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 320, 240).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+        val width = 320
+        val height = 240
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, 400_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 30)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val inputSurface = codec.createInputSurface()
         codec.start()
 
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -428,34 +594,80 @@ class LocalRecordingEndToEndTest {
         var muxerStarted = false
         val bufferInfo = MediaCodec.BufferInfo()
         var writtenSamples = 0
+        var sentFrames = 0
+        var inputDone = false
+        var outputDone = false
         try {
-            repeat(8) { frameIndex ->
-                val canvas = inputSurface.lockCanvas(null)
-                canvas.drawARGB(255, 16 * frameIndex, 40, 120)
-                inputSurface.unlockCanvasAndPost(canvas)
-            }
-            codec.signalEndOfInputStream()
-            var eos = false
-            while (!eos) {
-                val idx = codec.dequeueOutputBuffer(bufferInfo, 25_000)
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        if (sentFrames >= 8) {
+                            codec.queueInputBuffer(
+                                inIdx,
+                                0,
+                                0,
+                                0L,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputDone = true
+                        } else {
+                            val yValue = ((16 + sentFrames * 16) and 0xFF).toByte()
+                            val inputImage = codec.getInputImage(inIdx)
+                            if (inputImage != null) {
+                                inputImage.planes.forEachIndexed { planeIdx, plane ->
+                                    val buf = plane.buffer
+                                    buf.clear()
+                                    val fill = if (planeIdx == 0) yValue else 128.toByte()
+                                    while (buf.hasRemaining()) {
+                                        buf.put(fill)
+                                    }
+                                }
+                            } else {
+                                codec.getInputBuffer(inIdx)?.let { buf ->
+                                    buf.clear()
+                                    while (buf.hasRemaining()) {
+                                        buf.put(yValue)
+                                    }
+                                }
+                            }
+                            val inputSize = codec.getInputBuffer(inIdx)?.capacity()
+                                ?: (width * height * 3 / 2)
+                            codec.queueInputBuffer(
+                                inIdx,
+                                0,
+                                inputSize,
+                                sentFrames * 33_333L,
+                                0,
+                            )
+                            sentFrames++
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, 25_000)
                 when {
-                    idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         trackIndex = muxer.addTrack(codec.outputFormat)
                         muxer.start()
                         muxerStarted = true
                     }
-                    idx >= 0 -> {
-                        val encoded = codec.getOutputBuffer(idx)
-                        if (encoded != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                    outIdx >= 0 -> {
+                        val encoded = codec.getOutputBuffer(outIdx)
+                        if (encoded != null &&
+                            bufferInfo.size > 0 &&
+                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                            muxerStarted
+                        ) {
                             encoded.position(bufferInfo.offset)
                             encoded.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(trackIndex, encoded, bufferInfo)
                             writtenSamples++
                         }
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            eos = true
+                            outputDone = true
                         }
-                        codec.releaseOutputBuffer(idx, false)
+                        codec.releaseOutputBuffer(outIdx, false)
                     }
                 }
             }
@@ -466,7 +678,6 @@ class LocalRecordingEndToEndTest {
             runCatching { muxer.release() }
             runCatching { codec.stop() }
             runCatching { codec.release() }
-            runCatching { inputSurface.release() }
         }
         assertNotNull(outputFile)
         assertTrue("Expected written samples from real MediaCodec", writtenSamples > 0)

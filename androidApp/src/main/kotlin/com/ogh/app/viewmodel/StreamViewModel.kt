@@ -30,6 +30,7 @@ import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.StreamingStats
 import com.ogh.shared.domain.Subsystems
+import com.ogh.shared.domain.VideoDimensions
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import com.ogh.shared.ui.RecordingsUiState
@@ -128,6 +129,8 @@ class StreamViewModel(
     private var settingsSnapshot = AppSettings()
     private val settingsSaveMutex = Mutex()
     private val settingsSaveRequests = Channel<Unit>(Channel.CONFLATED)
+    @Volatile
+    private var recordingFolderSaveInFlight = false
     private var stopRequested = false
 
     val isConfigurationLocked: Boolean
@@ -304,33 +307,38 @@ class StreamViewModel(
         _settingsLoaded.first { it }
         return settingsSaveMutex.withLock {
             if (isConfigurationLocked) return@withLock false
-            val candidateVideo = _videoSettings.value.copy(recordingFolderUri = uri)
-            val candidateSnapshot = settingsSnapshot.copy(
-                videoSettings = candidateVideo,
-                audioSettings = _audioSettings.value,
-                streamMetadata = _streamMetadata.value,
-            )
-            val succeeded = if (settingsStore == null) {
-                true
-            } else {
-                try {
-                    settingsStore.save(candidateSnapshot)
-                    true
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-            if (succeeded) {
-                _videoSettings.update { it.copy(recordingFolderUri = uri) }
-                settingsSnapshot = settingsSnapshot.copy(
-                    videoSettings = _videoSettings.value,
+            recordingFolderSaveInFlight = true
+            try {
+                val candidateVideo = _videoSettings.value.copy(recordingFolderUri = uri)
+                val candidateSnapshot = settingsSnapshot.copy(
+                    videoSettings = candidateVideo,
                     audioSettings = _audioSettings.value,
                     streamMetadata = _streamMetadata.value,
                 )
+                val succeeded = if (settingsStore == null) {
+                    true
+                } else {
+                    try {
+                        settingsStore.save(candidateSnapshot)
+                        true
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+                if (succeeded) {
+                    _videoSettings.update { it.copy(recordingFolderUri = uri) }
+                    settingsSnapshot = settingsSnapshot.copy(
+                        videoSettings = _videoSettings.value,
+                        audioSettings = _audioSettings.value,
+                        streamMetadata = _streamMetadata.value,
+                    )
+                }
+                succeeded
+            } finally {
+                recordingFolderSaveInFlight = false
             }
-            succeeded
         }
     }
 
@@ -487,12 +495,14 @@ class StreamViewModel(
     /** Validates whether a local recording can begin (0 destinations is allowed). */
     fun validateForRecording(): String? {
         if (!_settingsLoaded.value) return "Settings are still loading. Try again in a moment."
+        if (recordingFolderSaveInFlight) return "Saving recording folder. Try again in a moment."
         if (_recordingState.value.isActive) return "Recording is already active"
         return null
     }
 
     /** Enters a busy state before recording permission or storage checks begin. */
     fun beginRecordingPreparing(): Boolean {
+        if (recordingFolderSaveInFlight) return false
         if (_recordingState.value.isActive) return false
         if (_streamState.value == StreamState.PREPARING) return false
         recordingGeneration++
@@ -521,6 +531,7 @@ class StreamViewModel(
         context: Context,
         resultCode: Int? = null,
         data: Intent? = null,
+        windowBounds: VideoDimensions? = null,
     ) {
         if (_recordingState.value != RecordingState.PREPARING) {
             log(Subsystems.CAPTURE, LogLevel.WARNING, "Ignored recording start without a Record request")
@@ -568,6 +579,7 @@ class StreamViewModel(
                     videoSettings = video,
                     audioSettings = audio,
                     enabledDestinationCount = destCount,
+                    windowBounds = windowBounds,
                 )
                 if (startError != null) {
                     if (generation == recordingGeneration) {
@@ -950,9 +962,7 @@ class StreamViewModel(
         _recordingStatusMessage.value = message
         _recordingElapsedSeconds.value = 0L
         recordingHasAudioTrack = false
-        if (_streamState.value !in setOf(StreamState.STREAMING, StreamState.PAUSED)) {
-            _isVideoPaused.value = false
-        }
+        _isVideoPaused.value = syncedPauseStateAfterRecordingEnds()
         log(Subsystems.CAPTURE, LogLevel.INFO, "Local recording stopped (saved=$saved)")
     }
 
@@ -962,10 +972,18 @@ class StreamViewModel(
         _recordingStatusMessage.value = message
         _recordingElapsedSeconds.value = 0L
         recordingHasAudioTrack = false
-        if (_streamState.value !in setOf(StreamState.STREAMING, StreamState.PAUSED)) {
-            _isVideoPaused.value = false
-        }
+        _isVideoPaused.value = syncedPauseStateAfterRecordingEnds()
         log(Subsystems.CAPTURE, LogLevel.ERROR, "Local recording error (partialSaved=$partialSaved)")
+    }
+
+    private fun syncedPauseStateAfterRecordingEnds(): Boolean {
+        val service = ScreenCaptureService.instance
+        if (service != null) return service.snapshot().isVideoPaused
+        return _isVideoPaused.value && _streamState.value in setOf(
+            StreamState.STREAMING,
+            StreamState.PAUSED,
+            StreamState.PREPARING,
+        )
     }
 
     // --- Logging ---

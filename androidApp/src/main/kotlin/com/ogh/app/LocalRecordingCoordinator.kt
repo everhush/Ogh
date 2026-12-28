@@ -42,7 +42,6 @@ internal object PendingPublicationJsonCodec {
                 val mediaStoreUri = obj.nullableString("mediaStoreUri")
                 val safUri = obj.nullableString("safUri")
                 if (stagingFile != null && !fileExists(stagingFile)) continue
-                if (legacyFile != null && !fileExists(legacyFile)) continue
                 if (mediaStoreUri == null && safUri == null && legacyFile == null) continue
                 add(
                     LocalRecordingHandle(
@@ -196,7 +195,8 @@ internal class PendingPublicationQueue(
     private fun sameTarget(a: LocalRecordingHandle, b: LocalRecordingHandle): Boolean =
         (a.mediaStoreUri != null && a.mediaStoreUri == b.mediaStoreUri) ||
             (a.safUri != null && a.safUri == b.safUri) ||
-            (a.legacyFile != null && a.legacyFile.absolutePath == b.legacyFile?.absolutePath)
+            (a.legacyFile != null && a.legacyFile.absolutePath == b.legacyFile?.absolutePath) ||
+            (a.stagingFile != null && a.stagingFile.absolutePath == b.stagingFile?.absolutePath)
 }
 
 /**
@@ -329,8 +329,12 @@ internal object LocalRecordingCoordinator {
             val recovered = handle.copy(descriptor = null, hasMuxedFrames = true)
             when (bridge.validatePlayableMp4(recovered)) {
                 Mp4Validation.PLAYABLE -> {
-                    val result = finalize(recovered)
-                    queue.recordIfFailed(result)
+                    when (val result = finalize(recovered)) {
+                        is FinalizeResult.Saved,
+                        FinalizeResult.Discarded,
+                        -> queue.finishRetry(recovered, remove = true)
+                        is FinalizeResult.PublicationFailed -> queue.recordIfFailed(result)
+                    }
                 }
                 Mp4Validation.UNAVAILABLE -> {
                     queue.recordIfFailed(
@@ -342,6 +346,7 @@ internal object LocalRecordingCoordinator {
                 }
                 Mp4Validation.INVALID -> {
                     LocalRecordingStorage.cleanupEmptyHandle(bridge, recovered)
+                    queue.finishRetry(recovered, remove = true)
                 }
             }
             activeStaging.remove(handle)

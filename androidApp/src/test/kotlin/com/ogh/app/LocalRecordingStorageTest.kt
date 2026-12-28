@@ -545,11 +545,86 @@ class LocalRecordingStorageTest {
         assertEquals(legacyFile.absolutePath, decoded[1].legacyFile?.absolutePath)
         assertEquals("legacy.mp4", decoded[1].displayName)
 
-        // Missing files on disk are pruned during decode.
+        // Missing legacy files remain queued so validation can classify unmounted storage as UNAVAILABLE.
         assertTrue(legacyFile.delete())
-        val afterDelete = PendingPublicationJsonCodec.decode(encoded)
-        assertEquals(1, afterDelete.size)
-        assertEquals("staged.mp4", afterDelete.single().displayName)
+        val afterLegacyDelete = PendingPublicationJsonCodec.decode(encoded)
+        assertEquals(2, afterLegacyDelete.size)
+        assertEquals(legacyFile.absolutePath, afterLegacyDelete[1].legacyFile?.absolutePath)
+
+        // Missing private staging files are still pruned during decode.
+        assertTrue(stagingFile.delete())
+        val afterStagingDelete = PendingPublicationJsonCodec.decode(encoded)
+        assertEquals(1, afterStagingDelete.size)
+        assertEquals("legacy.mp4", afterStagingDelete.single().displayName)
+    }
+
+    @Test
+    fun recoverInterruptedStaging_retiresMatchingPendingQueueEntryAfterPublish() {
+        val stagingDir = File(tempFolder.root, "staging").apply { mkdirs() }
+        val stagedFile = File(stagingDir, "interrupted.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/dup",
+            stagingFile = stagedFile,
+            filePath = stagedFile.absolutePath,
+            displayName = stagedFile.name,
+            hasMuxedFrames = true,
+        )
+
+        val bridge = FakeStorageBridge(
+            root = tempFolder.root,
+            validationForHandle = { candidate ->
+                val file = candidate.stagingFile
+                if (file != null && file.exists()) Mp4Validation.PLAYABLE else Mp4Validation.INVALID
+            },
+        )
+        val activeStaging = ActiveStagingTracker(InMemoryPendingStore())
+        val pendingQueue = PendingPublicationQueue(InMemoryPendingStore())
+
+        // Simulate crash after queuing PublicationFailed and before removing active staging.
+        pendingQueue.recordIfFailed(FinalizeResult.PublicationFailed(handle, "Interrupted before cleanup"))
+        activeStaging.register(handle)
+
+        LocalRecordingCoordinator.recoverInterruptedStaging(
+            bridge = bridge,
+            handles = activeStaging.snapshot(),
+            queue = pendingQueue,
+            activeStaging = activeStaging,
+            finalize = { h -> LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34) },
+        )
+
+        assertFalse(stagedFile.exists(), "Staged file should be deleted once published")
+        assertTrue(activeStaging.snapshot().isEmpty())
+        assertTrue(pendingQueue.snapshotPending().isEmpty())
+
+        // A follow-up retry pass must not run on the retired entry or delete the published SAF doc.
+        for (queued in pendingQueue.acquireRetryBatch()) {
+            val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, queued, sdkInt = 34)
+            pendingQueue.finishRetry(queued, remove = result !is FinalizeResult.PublicationFailed)
+        }
+        assertTrue(bridge.deletedSafUris.isEmpty())
+    }
+
+    @Test
+    fun isSafMp4Document_excludesDirectoriesEvenWithMp4Extension() {
+        assertFalse(
+            LocalRecordingLibrary.isSafMp4Document(
+                mimeType = "vnd.android.document/directory",
+                displayName = "clips.mp4",
+            ),
+        )
+        assertTrue(
+            LocalRecordingLibrary.isSafMp4Document(
+                mimeType = "application/octet-stream",
+                displayName = "clip.MP4",
+            ),
+        )
+        assertTrue(
+            LocalRecordingLibrary.isSafMp4Document(
+                mimeType = "video/mp4",
+                displayName = "video",
+            ),
+        )
     }
 }
 

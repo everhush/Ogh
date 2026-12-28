@@ -49,7 +49,7 @@ private class AndroidRecordingLibraryBridge(context: Context) : RecordingLibrary
                 val docId = if (idCol >= 0) cursor.getString(idCol) else continue
                 val name = if (nameCol >= 0) cursor.getString(nameCol).orEmpty() else ""
                 val mime = if (mimeCol >= 0) cursor.getString(mimeCol).orEmpty() else ""
-                if (mime != "video/mp4" && !name.endsWith(".mp4", ignoreCase = true)) continue
+                if (!LocalRecordingLibrary.isSafMp4Document(mime, name)) continue
                 val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
                 val modified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else 0L
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
@@ -141,6 +141,11 @@ private class AndroidRecordingLibraryBridge(context: Context) : RecordingLibrary
 
 /** Local-only archive browser backed by the user-selected SAF folder or Movies/Ogh. */
 internal object LocalRecordingLibrary {
+
+    internal fun isSafMp4Document(mimeType: String?, displayName: String?): Boolean {
+        if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) return false
+        return mimeType == "video/mp4" || displayName.orEmpty().endsWith(".mp4", ignoreCase = true)
+    }
 
     fun listRecordings(
         context: Context,

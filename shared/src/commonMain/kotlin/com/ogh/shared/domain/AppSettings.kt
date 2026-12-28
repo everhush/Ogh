@@ -18,7 +18,9 @@ data class AppSettings(
 /**
  * Video-specific settings.
  *
- * @property resolution Display resolution preset.
+ * @property source Selected capture source.
+ * @property resolution Display resolution preset used for live streaming.
+ * @property recordingMaxQuality Maximum quality cap for adaptive local recording.
  * @property fps Frames per second.
  * @property bitrate Video bitrate in bits per second.
  * @property lockOrientation Whether to keep the app interface in portrait.
@@ -27,6 +29,7 @@ data class AppSettings(
 data class VideoSettings(
     val source: VideoSource = VideoSource.SCREEN,
     val resolution: Resolution = Resolution.HD_720,
+    val recordingMaxQuality: Resolution = Resolution.FHD_1080,
     val fps: Int = 30,
     val bitrate: Int = 2_500_000,
     val lockOrientation: Boolean = true,

@@ -75,6 +75,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
@@ -115,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private var pendingLiveAudioSettings: AudioSettings? = null
     private var pendingRecordingStart = false
     private var pendingStoragePermissionForLibrary = false
+    private var reconciledFolderGrants = false
 
     private data class WindowPolicyState(
         val streamState: StreamState,
@@ -135,7 +137,9 @@ class MainActivity : ComponentActivity() {
                     service.recordingCallback = viewModel
                 }
                 viewModel.syncFromService(snapshot)
-                service.retryPendingPublicationsAsync()
+                if (reconciledFolderGrants) {
+                    service.retryPendingPublicationsAsync()
+                }
             }
         }
 
@@ -348,7 +352,12 @@ class MainActivity : ComponentActivity() {
         if (granted) {
             if (isSessionLive()) {
                 pendingRecordingStart = false
-                viewModel.startPreparedRecording(applicationContext, resultCode = null, data = null)
+                viewModel.startPreparedRecording(
+                    applicationContext,
+                    resultCode = null,
+                    data = null,
+                    windowBounds = RecordingResolutionResolver.currentActivityWindowDimensions(this),
+                )
             } else {
                 checkAudioPermissionAndStart()
             }
@@ -522,6 +531,15 @@ class MainActivity : ComponentActivity() {
             Screen.PREVIEW
         }
         previousRootScreen = currentScreen
+
+        lifecycleScope.launch {
+            viewModel.settingsLoaded.first { it }
+            reconcilePersistedFolderGrants(viewModel.videoSettings.value)
+            reconciledFolderGrants = true
+            if (previewServiceBound) {
+                ScreenCaptureService.instance?.retryPendingPublicationsAsync()
+            }
+        }
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -1162,7 +1180,12 @@ class MainActivity : ComponentActivity() {
 
         if (isSessionLive()) {
             pendingRecordingStart = false
-            viewModel.startPreparedRecording(applicationContext, resultCode = null, data = null)
+            viewModel.startPreparedRecording(
+                applicationContext,
+                resultCode = null,
+                data = null,
+                windowBounds = RecordingResolutionResolver.currentActivityWindowDimensions(this),
+            )
         } else {
             checkAudioPermissionAndStart()
         }
@@ -1340,7 +1363,12 @@ class MainActivity : ComponentActivity() {
                 },
                 isServiceReady = { ScreenCaptureService.instance != null },
                 onServiceReady = {
-                    viewModel.startPreparedRecording(applicationContext, resultCode, data)
+                    viewModel.startPreparedRecording(
+                        applicationContext,
+                        resultCode,
+                        data,
+                        windowBounds = RecordingResolutionResolver.currentActivityWindowDimensions(this@MainActivity),
+                    )
                 },
                 onPreparationFailed = { message, isError ->
                     viewModel.recordingPreparationFailed(message, isError = isError)
@@ -1445,6 +1473,18 @@ class MainActivity : ComponentActivity() {
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
         }
+    }
+
+    private fun reconcilePersistedFolderGrants(settings: VideoSettings) {
+        val currentFolder = settings.recordingFolderUri
+        val currentPauseImage = settings.pauseImageUri
+        contentResolver.persistedUriPermissions
+            .filter { perm ->
+                perm.isWritePermission &&
+                    perm.uri.toString() != currentFolder &&
+                    perm.uri.toString() != currentPauseImage
+            }
+            .forEach { perm -> releaseRecordingFolderPermission(perm.uri) }
     }
 
     private fun applyWindowPolicy(
