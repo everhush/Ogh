@@ -391,6 +391,166 @@ class LocalRecordingStorageTest {
         controller.clearStopPending()
         assertFalse(controller.isRunning())
     }
+
+    @Test
+    fun finalize_legacyFileUnavailableValidation_preservesFileAndQueuesRetry() {
+        val bridge = FakeStorageBridge(tempFolder.root, mp4Validation = Mp4Validation.UNAVAILABLE)
+        val legacyFile = File(bridge.legacyMoviesOghDirectory(), "Ogh_2026-04-01_12-00-00.mp4").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            legacyFile = legacyFile,
+            filePath = legacyFile.absolutePath,
+            displayName = legacyFile.name,
+            hasMuxedFrames = true,
+        )
+        val queue = PendingPublicationQueue(InMemoryPendingStore())
+
+        val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 28)
+        queue.recordIfFailed(result)
+
+        assertIs<FinalizeResult.PublicationFailed>(result)
+        assertTrue(legacyFile.exists())
+        assertEquals(listOf(handle.copy(descriptor = null)), queue.snapshotPending())
+    }
+
+    @Test
+    fun recoverInterruptedStaging_publishesPlayablePreservesUnavailableAndDiscardsInvalid() {
+        val stagingDir = File(tempFolder.root, "staging").apply { mkdirs() }
+        val playable = File(stagingDir, "playable.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val unavailable = File(stagingDir, "unavailable.mp4").apply { writeBytes(byteArrayOf(4, 5, 6)) }
+        val invalid = File(stagingDir, "invalid.mp4").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+
+        val playableHandle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/playable",
+            stagingFile = playable,
+            filePath = playable.absolutePath,
+            displayName = playable.name,
+            hasMuxedFrames = true,
+        )
+        val unavailableHandle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/unavailable",
+            stagingFile = unavailable,
+            filePath = unavailable.absolutePath,
+            displayName = unavailable.name,
+            hasMuxedFrames = true,
+        )
+        val invalidHandle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/invalid",
+            stagingFile = invalid,
+            filePath = invalid.absolutePath,
+            displayName = invalid.name,
+            hasMuxedFrames = true,
+        )
+
+        val validations = mapOf(
+            playable.absolutePath to Mp4Validation.PLAYABLE,
+            unavailable.absolutePath to Mp4Validation.UNAVAILABLE,
+            invalid.absolutePath to Mp4Validation.INVALID,
+        )
+        val bridge = FakeStorageBridge(
+            root = tempFolder.root,
+            validationForHandle = { handle ->
+                validations[handle.stagingFile?.absolutePath.orEmpty()] ?: Mp4Validation.INVALID
+            },
+        )
+        val activeStore = InMemoryPendingStore()
+        val activeStaging = ActiveStagingTracker(activeStore)
+        activeStaging.register(playableHandle)
+        activeStaging.register(unavailableHandle)
+        activeStaging.register(invalidHandle)
+        val pendingQueue = PendingPublicationQueue(InMemoryPendingStore())
+
+        LocalRecordingCoordinator.recoverInterruptedStaging(
+            bridge = bridge,
+            handles = activeStaging.snapshot(),
+            queue = pendingQueue,
+            activeStaging = activeStaging,
+            finalize = { h -> LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34) },
+        )
+
+        assertFalse(playable.exists(), "Published staging file should be deleted after SAF copy")
+        assertTrue(unavailable.exists(), "Unavailable staging file must stay on disk for retry")
+        assertFalse(invalid.exists(), "Confirmed invalid MP4 should be discarded")
+        assertEquals(listOf("content://saf/doc/invalid"), bridge.deletedSafUris)
+        assertEquals(
+            setOf(unavailable.absolutePath),
+            pendingQueue.protectedStagingPaths(),
+        )
+        assertTrue(activeStaging.snapshot().isEmpty())
+    }
+
+    @Test
+    fun activeStagingTracker_deduplicatesAndProtectsSafUris() {
+        val stagingFile = File(tempFolder.root, "staging/active.mp4")
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/active",
+            stagingFile = stagingFile,
+            filePath = stagingFile.absolutePath,
+            displayName = "active.mp4",
+            hasMuxedFrames = false,
+        )
+        val store = InMemoryPendingStore()
+        val tracker = ActiveStagingTracker(store)
+
+        tracker.register(handle)
+        tracker.register(handle)
+        assertEquals(setOf(stagingFile.absolutePath), tracker.protectedStagingPaths())
+        assertEquals(setOf("content://saf/doc/active"), tracker.activeStagedSafUris())
+
+        tracker.remove(handle)
+        assertTrue(tracker.snapshot().isEmpty())
+    }
+
+    @Test
+    fun pendingPublicationJsonCodec_roundTripsSafMediaStoreStagingAndLegacyPaths() {
+        val legacyFile = File(tempFolder.root, "Movies/Ogh/legacy.mp4").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        val stagingFile = File(tempFolder.root, "staging/staged.mp4").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(4, 5, 6))
+        }
+        val handles = listOf(
+            LocalRecordingHandle(
+                descriptor = null,
+                safUri = "content://saf/doc/9",
+                stagingFile = stagingFile,
+                filePath = stagingFile.absolutePath,
+                displayName = "staged.mp4",
+                hasMuxedFrames = true,
+            ),
+            LocalRecordingHandle(
+                descriptor = null,
+                legacyFile = legacyFile,
+                filePath = legacyFile.absolutePath,
+                displayName = "legacy.mp4",
+                hasMuxedFrames = true,
+            ),
+        )
+
+        val encoded = PendingPublicationJsonCodec.encode(handles)
+        val decoded = PendingPublicationJsonCodec.decode(encoded)
+
+        assertEquals(2, decoded.size)
+        assertEquals(stagingFile.absolutePath, decoded[0].stagingFile?.absolutePath)
+        assertEquals("content://saf/doc/9", decoded[0].safUri)
+        assertEquals(legacyFile.absolutePath, decoded[1].legacyFile?.absolutePath)
+        assertEquals("legacy.mp4", decoded[1].displayName)
+
+        // Missing files on disk are pruned during decode.
+        assertTrue(legacyFile.delete())
+        val afterDelete = PendingPublicationJsonCodec.decode(encoded)
+        assertEquals(1, afterDelete.size)
+        assertEquals("staged.mp4", afterDelete.single().displayName)
+    }
 }
 
 private class FakeRecordController : RecordController {
@@ -470,6 +630,7 @@ private class FakeStorageBridge(
     private val safCopyFails: Boolean = false,
     private val openSafError: Throwable? = null,
     private val requireExistingDirForSpace: Boolean = false,
+    private val validationForHandle: ((LocalRecordingHandle) -> Mp4Validation)? = null,
 ) : RecordingStorageBridge {
     val deletedMediaStoreUris = mutableListOf<String>()
     val deletedSafUris = mutableListOf<String>()
@@ -479,7 +640,8 @@ private class FakeStorageBridge(
     override fun probeSafDirectoryBytes(folderUri: String): Long? = safBytes
     override fun probeFileDescriptorBytes(fd: FileDescriptor): Long? = safBytes
     override fun isDescriptorSeekable(descriptor: RecordingDescriptor): Boolean = descriptorSeekable
-    override fun validatePlayableMp4(handle: LocalRecordingHandle): Mp4Validation = mp4Validation
+    override fun validatePlayableMp4(handle: LocalRecordingHandle): Mp4Validation =
+        validationForHandle?.invoke(handle) ?: mp4Validation
     override fun availableBytesForDirectory(dir: File): Long =
         if (requireExistingDirForSpace && !dir.exists()) 0L else directoryBytes
     override fun primaryMoviesAvailableBytes(): Long = primaryBytes

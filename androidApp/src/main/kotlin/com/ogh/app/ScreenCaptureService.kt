@@ -34,8 +34,6 @@ import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRende
 import com.pedro.encoder.utils.gl.AspectRatioMode
 import com.pedro.encoder.utils.gl.TranslateTo
 import com.pedro.library.base.recording.RecordController
-import com.pedro.library.multiple.MultiStream
-import com.pedro.library.multiple.MultiType
 import com.ogh.shared.domain.AudioConfig
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.DestinationConnectionStatus
@@ -55,9 +53,10 @@ import kotlinx.coroutines.launch
  * Android requires MediaProjection to run inside a foreground service
  * (mandatory since Android 10, enforced with foregroundServiceType since Android 14).
  *
- * This service owns the complete MultiStream lifecycle. A bound, non-foreground
- * instance can prepare and render the idle camera preview. The same pipeline is
- * promoted to a foreground session, publishes RTMP, and is released here.
+ * This service owns the complete [OghMultiRtmpStream] pipeline lifecycle. A bound,
+ * non-foreground instance can prepare and render the idle camera preview. The same
+ * pipeline is promoted to a foreground session, publishes RTMP attempts, records locally,
+ * and is released here.
  *
  * Audio source selection (based on settings):
  * - mic ON + system OFF → MicrophoneSource
@@ -108,10 +107,11 @@ class ScreenCaptureService : Service() {
         val streamStartedElapsedMs: Long,
     )
 
-    private lateinit var multiStream: MultiStream
+    private lateinit var multiStream: OghMultiRtmpStream
     private var recordController = FdAwareRecordController()
     private val binder = LocalBinder()
     private var destinationCount = 1
+    private var pendingOutputCheckers: Array<ConnectChecker>? = null
     private var notificationManager: NotificationManager? = null
     private var mediaProjection: MediaProjection? = null
     private val projectionCallbackHandler = Handler(Looper.getMainLooper())
@@ -236,7 +236,7 @@ class ScreenCaptureService : Service() {
         notificationManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         createNotificationChannel()
 
-        initializeStream(destinationCount)
+        initializeStream()
         physicalOrientationTracker = PhysicalOrientationTracker(
             applicationContext,
             displayFallbackOrientation(CameraHelper.getCameraOrientation(applicationContext)),
@@ -248,18 +248,44 @@ class ScreenCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "Service started")
-        startForegroundNotification(
-            usesMediaProjection = intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true,
-            usesCamera = intent?.getBooleanExtra(EXTRA_USES_CAMERA, false) == true,
-            usesMicrophone = intent?.getBooleanExtra(EXTRA_USES_MICROPHONE, false) == true,
-            text = if (isSessionActive() || hasActiveRecordingWork()) {
-                activeNotificationText()
-            } else {
-                "Preparing stream…"
-            },
-        )
+        runCatching {
+            startForegroundNotification(
+                usesMediaProjection = (intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true) ||
+                    mediaProjection != null,
+                usesCamera = (intent?.getBooleanExtra(EXTRA_USES_CAMERA, false) == true) ||
+                    (isSessionActive() && selectedVideoSource.usesCamera),
+                usesMicrophone = (intent?.getBooleanExtra(EXTRA_USES_MICROPHONE, false) == true) ||
+                    (isSessionActive() && micEnabled),
+                text = if (isSessionActive() || hasActiveRecordingWork()) {
+                    activeNotificationText()
+                } else {
+                    "Preparing stream…"
+                },
+            )
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to promote service to foreground on start", error)
+            handleForegroundStartFailure(error)
+        }
         // A MediaProjection grant cannot be recreated after process death.
         return START_NOT_STICKY
+    }
+
+    @Synchronized
+    private fun handleForegroundStartFailure(error: Throwable) {
+        val message = error.message?.takeIf(String::isNotBlank)
+            ?: "Failed to promote streaming service"
+        if (hasActiveRecordingWork()) {
+            val streamCb = connectionCallback
+            stopStreamOnly()
+            stopLocalRecording(reason = message, isError = true)
+            streamCb?.onConnectionFailed(message)
+        } else if (sessionPrepared || isStreaming()) {
+            val callback = connectionCallback
+            finishSession()
+            callback?.onConnectionFailed(message)
+        } else {
+            stopSelf()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -350,6 +376,10 @@ class ScreenCaptureService : Service() {
         isForegroundService = false
         pendingStreamPreparation = false
         pendingRecordingPreparation = false
+        recordingHasAudioTrack = false
+        recordingStartedElapsedMs = 0L
+        recordingState = RecordingState.IDLE
+        recordingStatusMessage = null
         streamStartedElapsedMs = 0L
         videoPaused = false
         connectionCallback = null
@@ -375,9 +405,6 @@ class ScreenCaptureService : Service() {
         systemAudioEnabled = systemAudioEnabled,
         streamStartedElapsedMs = streamStartedElapsedMs,
     )
-
-    /** Whether the current pipeline already ended its RTMP attempt while kept alive. */
-    fun hasEndedStreamAttempt(): Boolean = outputs.hasEndedCurrentAttempt()
 
     /** Whether an active local recording was started with an audio track. */
     fun hasRecordingAudioTrack(): Boolean = recordingHasAudioTrack
@@ -412,23 +439,19 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /** Rebuilds the publisher for the exact number of enabled RTMP destinations. */
+    private fun hasPendingFinalization(): Boolean =
+        synchronized(recordingHandleLock) { activeFinalizationCount > 0 }
+
+    /**
+     * Prepares a fresh [OutputSessionTracker.Pipeline] for [count] enabled RTMP
+     * destinations without tearing down an active local recording or idle preview.
+     */
     @Synchronized
     fun configureDestinations(count: Int): Boolean {
         require(count > 0) { "At least one destination is required" }
-        // A pipeline whose outputs have all ended belongs to the session that just
-        // failed; its release is tied to that pipeline, so a new session gets a new one.
-        if (outputs.canReuseCurrent(count)) return true
-        // Never tear down a pipeline while an active local recording owns it.
-        if (hasActiveRecordingWork()) return false
-
-        clearPreview()
-        stopStream()
-        multiStream.release()
+        if (isStreaming() || hasPendingFinalization()) return false
         destinationCount = count
-        initializeStream(count)
-        preparedPreview = null
-        sessionPrepared = false
+        pendingOutputCheckers = outputs.startGeneration(count)
         return true
     }
 
@@ -445,7 +468,7 @@ class ScreenCaptureService : Service() {
         outputCount: Int,
     ): Boolean {
         if (!surface.isValid) return false
-        if (!isStreaming() && synchronized(recordingHandleLock) { activeFinalizationCount > 0 }) {
+        if (!isStreaming() && hasPendingFinalization()) {
             return false
         }
         val safeWidth = surfaceWidth.coerceAtLeast(1)
@@ -467,11 +490,11 @@ class ScreenCaptureService : Service() {
 
         val requiredCount = outputCount.coerceAtLeast(1)
         val requested = settings.previewConfiguration()
-        if (destinationCount != requiredCount || preparedPreview != requested) {
+        destinationCount = requiredCount
+        if (preparedPreview != requested) {
             clearPreview()
             multiStream.release()
-            destinationCount = requiredCount
-            initializeStream(requiredCount)
+            initializeStream()
             applyVideoSettings(settings)
             multiStream.changeVideoSource(createVideoSource(settings.source, null))
             multiStream.getGlInterface().setAspectRatioMode(AspectRatioMode.Fill)
@@ -588,36 +611,38 @@ class ScreenCaptureService : Service() {
             return false
         }
 
-        startForegroundNotification(
-            usesMediaProjection = needsProjection,
-            usesCamera = selectedVideoSource.usesCamera,
-            usesMicrophone = micEnabled,
-        )
         if (multiStream.isStreaming) stopStream()
-        val projection = when {
-            !needsProjection -> {
-                closeScreenSource()
-                clearMediaProjection()
-                null
-            }
-            reuseExistingProjection -> mediaProjection
-            else -> {
-                closeScreenSource()
-                clearMediaProjection()
-                mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
-                    ?: run {
-                        Log.e(TAG, "Failed to obtain MediaProjection")
-                        return false
-                    }
-            }
-        }
-        if (!reuseExistingProjection) {
-            installMediaProjection(projection)
+        if (!needsProjection || !reuseExistingProjection) {
+            closeScreenSource()
+            clearMediaProjection()
         }
 
+        var acquiredProjection: MediaProjection? = null
         return try {
+            startForegroundNotification(
+                usesMediaProjection = needsProjection,
+                usesCamera = selectedVideoSource.usesCamera,
+                usesMicrophone = micEnabled,
+            )
+            val projection = when {
+                !needsProjection -> null
+                reuseExistingProjection -> mediaProjection
+                else -> {
+                    mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
+                        ?: run {
+                            Log.e(TAG, "Failed to obtain MediaProjection")
+                            return false
+                        }
+                }
+            }
+            if (!reuseExistingProjection && projection != null) {
+                acquiredProjection = projection
+                installMediaProjection(projection)
+            }
+
             if (!canReusePreview) {
                 clearPreview()
+                preparedPreview = null
                 multiStream.changeVideoSource(createVideoSource(selectedVideoSource, projection))
             }
             configureAudioSource(projection)
@@ -628,10 +653,19 @@ class ScreenCaptureService : Service() {
                 audioConfig.isStereo,
                 audioConfig.bitrate,
             )
+            if (!prepared && acquiredProjection != null) {
+                closeScreenSource()
+                clearMediaProjection()
+            }
             sessionPrepared = prepared
             prepared
         } catch (error: Exception) {
             Log.e(TAG, "Failed to prepare stream", error)
+            if (acquiredProjection != null) {
+                closeScreenSource()
+                clearMediaProjection()
+            }
+            sessionPrepared = false
             false
         }
     }
@@ -836,29 +870,28 @@ class ScreenCaptureService : Service() {
     /**
      * Begins RTMP streaming to every configured endpoint using one encoder.
      *
-     * Endpoint order maps to RootEncoder's indexed RTMP clients.
+     * Endpoint order maps to the per-attempt [OghMultiRtmpStream] RTMP clients.
      */
     @Synchronized
     fun startStreams(endpoints: List<String>): Boolean {
+        require(endpoints.isNotEmpty()) { "At least one destination is required" }
         require(endpoints.size == destinationCount) {
             "Expected $destinationCount destinations, got ${endpoints.size}"
         }
         pendingStreamPreparation = false
-        val startedIndices = mutableListOf<Int>()
+        val checkers = pendingOutputCheckers?.takeIf { it.size == endpoints.size }
+            ?: outputs.startGeneration(endpoints.size)
+        pendingOutputCheckers = null
         return runCatching {
-            endpoints.forEachIndexed { index, endpoint ->
-                Log.i(TAG, "Starting RTMP destination ${index + 1}/$destinationCount (key redacted)")
-                multiStream.startStream(MultiType.RTMP, index, endpoint)
-                startedIndices.add(index)
-            }
+            Log.i(TAG, "Starting ${endpoints.size} RTMP destination(s) (keys redacted)")
+            multiStream.startRtmpAttempt(endpoints, checkers)
             streamStartedElapsedMs = SystemClock.elapsedRealtime()
             updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to start streams, rolling back", error)
-            startedIndices.forEach { index ->
-                runCatching { multiStream.stopStream(MultiType.RTMP, index) }
-            }
+            runCatching { multiStream.stopRtmpAttempt() }
+            outputs.endCurrentAttempt()
             streamStartedElapsedMs = 0L
             false
         }
@@ -1041,7 +1074,13 @@ class ScreenCaptureService : Service() {
         recordingStartedElapsedMs = 0L
         recordingState = RecordingState.SAVING
         recordingStatusMessage = "Saving recording…"
-        if (!isStreaming()) {
+        if (!isStreaming() && videoPaused) {
+            if (::multiStream.isInitialized) {
+                runCatching {
+                    multiStream.getGlInterface().clearFilters()
+                    applyCameraOrientation()
+                }
+            }
             videoPaused = false
         }
         updateNotification(activeNotificationText())
@@ -1165,17 +1204,21 @@ class ScreenCaptureService : Service() {
     /** Stops the active RTMP stream outputs while keeping any active recording alive. */
     @Synchronized
     fun stopStream() {
-        if (::multiStream.isInitialized && multiStream.isStreaming) {
-            Log.i(TAG, "Stopping stream")
-            stopAllOutputs(
-                outputCount = destinationCount,
-                stopOutput = { index -> multiStream.stopStream(MultiType.RTMP, index) },
-                isSessionStreaming = { multiStream.isStreaming },
-                stopSession = { multiStream.stopStream() },
-            )
+        pendingOutputCheckers = null
+        if (::multiStream.isInitialized) {
+            if (multiStream.isStreaming) {
+                Log.i(TAG, "Stopping stream")
+            }
+            multiStream.stopRtmpAttempt()
         }
         streamStartedElapsedMs = 0L
-        if (!isRecording()) {
+        if (!isRecording() && videoPaused) {
+            if (::multiStream.isInitialized) {
+                runCatching {
+                    multiStream.getGlInterface().clearFilters()
+                    applyCameraOrientation()
+                }
+            }
             videoPaused = false
         }
     }
@@ -1386,6 +1429,12 @@ class ScreenCaptureService : Service() {
         isForegroundService = false
         pendingStreamPreparation = false
         pendingRecordingPreparation = false
+        if (!hasActiveRecordingWork()) {
+            recordingHasAudioTrack = false
+            recordingStartedElapsedMs = 0L
+            recordingState = RecordingState.IDLE
+            recordingStatusMessage = null
+        }
         previewSurface = null
         preparedPreview = null
         sessionPrepared = false
@@ -1395,7 +1444,8 @@ class ScreenCaptureService : Service() {
         recordingCallback = null
         statusRouter.clear()
         destinationCount = 1
-        initializeStream(destinationCount)
+        pendingOutputCheckers = null
+        initializeStream()
         stopSelf()
     }
 
@@ -1447,15 +1497,12 @@ class ScreenCaptureService : Service() {
         finishSessionIfIdleAndNotPreviewing()
     }
 
-    private fun initializeStream(count: Int) {
+    private fun initializeStream() {
         preparedPreview = null
+        pendingOutputCheckers = outputs.startGeneration(destinationCount)
         recordController = FdAwareRecordController()
-        multiStream = MultiStream(
+        multiStream = OghMultiRtmpStream(
             baseContext,
-            outputs.startGeneration(count),
-            null,
-            null,
-            null,
             NoVideoSource(),
             NoAudioSource(),
         ).apply {

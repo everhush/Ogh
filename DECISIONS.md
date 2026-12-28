@@ -513,52 +513,66 @@ Users who disable the lock may see a portrait launch before the interface
 follows the device. Android 16 and newer can ignore orientation requests on
 large screens, so the preview must still be correct in a landscape interface.
 
-## ADR-019: Single-pipeline local MP4 recording with independent state
+## ADR-019: Single-pipeline local MP4 recording and independent RTMP attempt lifecycle
 
 Status: accepted
 
 ### Context
 
 Users need on-device MP4 recording both alongside RTMP streaming (Live→Record
-and Record→Go Live) and standalone with zero destinations, plus a simple way
-to browse, play, and delete saved files across API 24–36 without adding broad
-media permissions or a second capture/encoding pipeline.
+and Record→Go Live, plus Stop→Go Live and retrying Go Live after RTMP failure
+while recording continues) and standalone with zero destinations, as well as a
+local-only archive across API 24–36 without broad media permissions or a second
+capture/encoding pipeline.
 
-RootEncoder 2.7.5's `MultiStream` stores `rtmpClients` in a private list
-constructed with fixed `ConnectChecker` instances and provides no public API to
-swap checkers without rebuilding the pipeline.
+RootEncoder 2.7.5's `MultiStream` stores `rtmpClients` in a private constructor-
+bound list and clears stream state inside `stopStream()`, so restarting RTMP
+without rebuilding the encoder (or stopping an active recording) cannot be done
+safely with `MultiStream` directly.
 
 ### Decision
 
-- Route recording through the single `ScreenCaptureService` `MultiStream`
-  instance using `FdAwareRecordController` (direct seekable `FileDescriptor`
-  on API 26+ when supported, file path or `filesDir/recordings_staging` copy
-  fallback otherwise).
+- Replace direct `MultiStream` use inside `ScreenCaptureService` with
+  `OghMultiRtmpStream` (subclassing RootEncoder `StreamBase`). It owns the
+  single capture, GL, H.264/AAC encoder, and `FdAwareRecordController`
+  recording pipeline while creating and attaching fresh per-attempt
+  `RtmpClient` instances (`startRtmpAttempt` / `stopRtmpAttempt`), caching
+  immutable `SPS`/`PPS`/`VPS` sequence headers and audio parameters across RTMP
+  attempts as long as the recording/pipeline remains active.
+- Route recording through `ScreenCaptureService`'s `OghMultiRtmpStream` using
+  `FdAwareRecordController` (direct seekable `FileDescriptor` on API 26+ when
+  supported, file path or `filesDir/recordings_staging` copy fallback otherwise).
+  Split storage, staging/retry coordination, and archive browsing into
+  `LocalRecordingStorage`, `LocalRecordingCoordinator`, and
+  `LocalRecordingLibrary`.
 - Track `RecordingState` independently from `StreamState`. When starting
   recording with both audio sources off, record explicitly with
   `RecordTracks.VIDEO` and reject enabling audio mid-recording until stopped.
 - Keep `Settings` as the fresh-install screen while allowing **Stream**
   navigation with zero destinations so recording works without RTMP setup
   (**Go Live** stays disabled).
-- Support both startup orders (**Live→Record** and **Record→Go Live**) and
-  stopping either output while the other continues. Mark ended RTMP attempts
-  via `OutputSessionTracker.endCurrentAttempt()` without retiring the pipeline
-  while recording runs.
-- Defer restarting RTMP during the same active recording after an RTMP attempt
-  has ended; reject cleanly with **Stop recording before starting a new
-  broadcast** rather than introducing fragile callback aliasing over
-  `MultiStream`'s constructor-bound checkers.
+- Support both startup orders (**Live→Record** and **Record→Go Live**), stopping
+  either output while the other continues, and starting a fresh RTMP attempt
+  after **Stop** or terminal RTMP failure while recording keeps running. Mark
+  ended RTMP attempts via `OutputSessionTracker.endCurrentAttempt()` without
+  retiring the pipeline while recording runs, and preserve active recording
+  services when a subsequent **Go Live** startup fails or cancels.
+- Persist active staging files and failed SAF/MediaStore publication retries
+  (`ActiveStagingTracker` + `PendingPublicationQueue` in private
+  SharedPreferences) so process-interrupted staging recordings and temporary
+  validation/provider failures are recovered and retried rather than discarded by
+  orphan sweeps.
 - Provide a local-only **Recordings** screen under **Settings** backed by the
-  selected SAF tree (read+write persistable grant), `MediaStore` `Movies/Ogh`
-  on API 29+ (no extra permissions; shows current-install entries after
-  reinstall), or legacy `Movies/Ogh` on API 24–28 (`WRITE_EXTERNAL_STORAGE`
-  `maxSdkVersion="28"` and scoped `FileProvider` for safe playback).
+  selected SAF tree (read+write persistable grant persisted before releasing the
+  prior grant), `MediaStore` `Movies/Ogh` on API 29+ (no extra permissions;
+  shows current-install entries after reinstall), or legacy `Movies/Ogh` on
+  API 24–28 (`WRITE_EXTERNAL_STORAGE` `maxSdkVersion="28"` and scoped
+  `FileProvider` for safe playback).
 
 ### Consequences
 
-Single-encoder efficiency is preserved for concurrent stream + record sessions,
-no broad media permissions (`READ_MEDIA_VIDEO`, `MANAGE_EXTERNAL_STORAGE`) are
-added, and failed publications retry safely from a serialized queue without
-blocking capture or losing recordings. Re-enabling RTMP mid-recording after a
-disconnect/failure remains a follow-up requiring either upstream RootEncoder
-API support or a separate restart design.
+Single-encoder efficiency is preserved across concurrent stream + record
+sessions and **Stop → Go Live** / retry cycles during an active recording, no
+broad media permissions (`READ_MEDIA_VIDEO`, `MANAGE_EXTERNAL_STORAGE`) are
+added, and interrupted or temporarily unpublishable recordings recover cleanly
+on next startup or foreground retry without losing data or blocking capture.

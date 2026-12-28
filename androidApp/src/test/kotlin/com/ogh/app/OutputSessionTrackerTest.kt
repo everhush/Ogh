@@ -248,6 +248,14 @@ class OutputSessionTrackerTest {
         outputs[1].onDisconnect()
         assertTrue(session.events.isEmpty())
         assertTrue(endedPipelines.isEmpty())
+
+        // A subsequent Go Live attempt on the same service pipeline allocates a fresh generation.
+        val nextAttempt = tracker.startGeneration(2)
+        assertFalse(tracker.hasEndedCurrentAttempt())
+        assertTrue(tracker.canReuseCurrent(2))
+        nextAttempt[0].onConnectionSuccess()
+        outputs[0].onConnectionFailed("late from previous attempt")
+        assertEquals(listOf("success"), session.events)
     }
 
     // --- Session-level aggregation for the current pipeline ---

@@ -31,8 +31,9 @@ These properties define Ogh:
   service, or telemetry endpoint.
 - A session has one full-frame video source and one optional encoded audio
   track.
-- Capture and encoding happen once. RootEncoder `MultiStream` fans the encoded
-  packets out to all enabled destinations.
+- Capture and encoding happen once. `OghMultiRtmpStream` (subclassing
+  RootEncoder `StreamBase`) fans the encoded packets out to all enabled RTMP
+  destinations while sharing the same encoder with local MP4 recording.
 - A manual RTMP destination and each connected provider destination can be
   enabled or disabled independently.
 - Hiding video covers the full-frame source with a still-image filter; it does
@@ -274,7 +275,7 @@ RTMP connections.
 
 Ogh records the single encoded H.264/AAC output (or video-only when both
 microphone and system audio are off at start) directly to an MP4 file on-device
-through RootEncoder's `MultiStream` record controller (`FdAwareRecordController`).
+through `OghMultiRtmpStream` and `FdAwareRecordController`.
 Stream state and `RecordingState` (`IDLE`, `PREPARING`, `STARTING`,
 `RECORDING`, `SAVING`, `STOPPED`, `ERROR`) are tracked independently:
 
@@ -286,22 +287,26 @@ Stream state and `RecordingState` (`IDLE`, `PREPARING`, `STARTING`,
 - **Stop either independently:** stopping RTMP (or all RTMP outputs ending)
   ends only the stream attempt while recording continues; stopping recording
   finalizes the MP4 off the main thread while RTMP continues.
-- **Restarting RTMP during the same active recording:** after an RTMP attempt
-  has ended during an active recording, a new **Go Live** attempt is rejected
-  with **Stop recording before starting a new broadcast** because RootEncoder
-  2.7.5 binds `RtmpClient` checkers in `MultiStream`'s constructor.
+- **Restarting RTMP during the same active recording:** after **Stop** or a
+  terminal RTMP failure while recording continues, tapping **Go Live** starts a
+  fresh set of per-attempt RTMP clients on the active encoder and cached video/
+  audio sequence headers without stopping or interrupting the local recording.
 
 Storage routing:
 
 - **Custom folder (SAF `OpenDocumentTree`, any API):** persists read+write URI
-  access (awaiting durable settings persistence before releasing the previous
-  grant). Uses a direct seekable `FileDescriptor` on API 26+ when supported by
-  the provider, falling back to temporary staging under
-  `filesDir/recordings_staging` and copying to SAF on stop (with a persisted
-  retry queue for failed copies and orphan cleanup that skips active/queued
-  files). Ogh itself never uploads recordings, though a user-selected SAF
-  folder may be backed by a document provider that syncs or uploads files under
-  its own policy.
+  access (persisting the new folder durably before releasing the previous URI
+  grant, and keeping the previous setting and grant intact on save failure or
+  cancellation). Uses a direct seekable `FileDescriptor` on API 26+ when
+  supported by the provider (routing `"rw"`-only capability rejections to
+  staging without masking permission/provider errors), falling back to temporary
+  staging under `filesDir/recordings_staging` and copying to SAF on stop (trying
+  `"wt"` then `"w"`). Active staging handles (`ActiveStagingTracker`) and
+  pending publications (`PendingPublicationQueue`) are durably persisted so
+  process-interrupted recordings and temporary validation/provider failures are
+  recovered and retried without being deleted by orphan sweeps. Ogh itself never
+  uploads recordings, though a user-selected SAF folder may be backed by a
+  document provider that syncs or uploads files under its own policy.
 - **Default `Movies/Ogh` (API 29+):** creates a `MediaStore` video entry with
   `IS_PENDING = 1`, clears to `0` after `MediaExtractor` playability checks,
   and requires no extra storage permission. Note: after uninstall/reinstall,
@@ -314,10 +319,12 @@ Storage routing:
   non-exported `FileProvider` (`${applicationId}.fileprovider`).
 
 Storage checks require at least 50 MB free to start (unmeasured SAF providers
-are allowed) and stop automatically below 20 MB free while recording, reporting
+are allowed; staging checks create `recordings_staging` before probing space)
+and stop automatically below 20 MB free while recording, reporting
 **Low storage — partial recording saved** only when a playable MP4 was saved.
-Recordings without muxed video samples or failing `MediaExtractor` checks are
-discarded and deleted.
+Recordings confirmed empty/unplayable (`Mp4Validation.INVALID`) are discarded
+and deleted, whereas unreadable/transiently unavailable files
+(`Mp4Validation.UNAVAILABLE`) are preserved and queued for retry.
 
 The **Recordings** screen under **Settings** lists MP4 files from the active
 storage location with refresh, external playback (`ACTION_VIEW` with
@@ -680,6 +687,11 @@ also requests revocation.
 │       ├── kotlin/com/ogh/app/
 │       │   ├── MainActivity.kt
 │       │   ├── ScreenCaptureService.kt
+│       │   ├── OghMultiRtmpStream.kt
+│       │   ├── FdAwareRecordController.kt
+│       │   ├── LocalRecordingCoordinator.kt
+│       │   ├── LocalRecordingStorage.kt
+│       │   ├── LocalRecordingLibrary.kt
 │       │   ├── PauseSlateFactory.kt
 │       │   ├── data/          # Android DataStore and encrypted storage
 │       │   ├── oauth/         # auth, token storage, provider clients
@@ -820,9 +832,7 @@ The implemented application has no hosted backend, Ogh identity, media relay,
 cloud recording uploads, recording trimming/editing, chat, scene graph,
 overlays, picture-in-picture camera composition, multi-camera composition,
 adaptive bitrate controller, automatic network handoff, desktop/iOS binary, or
-unattended restart after process death. Restarting RTMP inside the same active
-recording after an earlier RTMP attempt ended is also deferred (stop recording
-first to start a new broadcast).
+unattended restart after process death.
 
 These are boundaries, not a roadmap. Code, models, permissions, dependencies,
 and documentation must not imply that an absent capability exists.

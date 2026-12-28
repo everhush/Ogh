@@ -71,6 +71,7 @@ import com.ogh.shared.ui.navigation.NavTab
 import com.ogh.shared.ui.navigation.OghNavigationBar
 import com.ogh.shared.ui.navigation.Screen
 import com.ogh.shared.ui.theme.OghTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -114,6 +115,13 @@ class MainActivity : ComponentActivity() {
     private var pendingLiveAudioSettings: AudioSettings? = null
     private var pendingRecordingStart = false
     private var pendingStoragePermissionForLibrary = false
+
+    private data class WindowPolicyState(
+        val streamState: StreamState,
+        val recordingState: RecordingState,
+        val videoSettings: VideoSettings,
+        val settingsLoaded: Boolean,
+    )
 
     private val previewServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -388,16 +396,22 @@ class MainActivity : ComponentActivity() {
             return@registerForActivityResult
         }
         lifecycleScope.launch {
-            val saved = viewModel.updateRecordingFolderUri(uri.toString())
-            if (saved) {
-                if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
-            } else {
-                if (previous != uri) releaseRecordingFolderPermission(uri)
-                Toast.makeText(
-                    this@MainActivity,
-                    "Could not save the selected folder",
-                    Toast.LENGTH_LONG,
-                ).show()
+            var saved = false
+            try {
+                saved = viewModel.updateRecordingFolderUri(uri.toString())
+                if (saved) {
+                    if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Could not save the selected folder",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            } finally {
+                if (!saved && previous != uri) {
+                    releaseRecordingFolderPermission(uri)
+                }
             }
         }
     }
@@ -517,16 +531,15 @@ class MainActivity : ComponentActivity() {
                     viewModel.videoSettings,
                     viewModel.settingsLoaded,
                 ) { state, recordingState, video, settingsLoaded ->
-                    listOf(state, recordingState, video, settingsLoaded)
-                }.collect { values ->
-                    val state = values[0] as StreamState
-                    val recordingState = values[1] as RecordingState
-                    val video = values[2] as VideoSettings
-                    val settingsLoaded = values[3] as Boolean
+                    WindowPolicyState(state, recordingState, video, settingsLoaded)
+                }.collect { policy ->
                     applyWindowPolicy(
-                        isActive = RecordingPolicy.locksConfiguration(state, recordingState),
-                        videoSettings = video,
-                        settingsLoaded = settingsLoaded,
+                        isActive = RecordingPolicy.locksConfiguration(
+                            policy.streamState,
+                            policy.recordingState,
+                        ),
+                        videoSettings = policy.videoSettings,
+                        settingsLoaded = policy.settingsLoaded,
                     )
                 }
             }
@@ -1287,53 +1300,59 @@ class MainActivity : ComponentActivity() {
 
     /** Creates short-lived provider broadcasts only after all capture permissions are granted. */
     private fun resolveEndpointsAndStartService(resultCode: Int?, data: Intent?) {
-        lifecycleScope.launch {
-            runCatching { resolveProviderEndpoints() }
-                .onSuccess { endpoints ->
-                    viewModel.setProviderEndpoints(endpoints)
-                    startCaptureService(resultCode, data)
-                }
-                .onFailure { error ->
-                    val message = error.message ?: "Could not prepare connected accounts"
-                    viewModel.preparationFailed(message)
-                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-                }
-        }
-    }
-
-    private fun startCaptureService(resultCode: Int?, data: Intent?) {
         val serviceIntent = createCaptureServiceIntent()
-        launchCaptureService(serviceIntent)
-
         lifecycleScope.launch {
-            repeat(SERVICE_START_ATTEMPTS) {
-                if (ScreenCaptureService.instance != null) {
-                    viewModel.startPreparedStream(resultCode, data)
-                    return@launch
-                }
-                delay(SERVICE_START_POLL_MS)
-            }
-            viewModel.preparationFailed("Failed to start streaming service")
-            stopService(serviceIntent)
-            Toast.makeText(this@MainActivity, "Failed to start streaming service", Toast.LENGTH_SHORT).show()
+            runPreparedServiceStartup(
+                resolveEndpoints = ::resolveProviderEndpoints,
+                onEndpointsResolved = viewModel::setProviderEndpoints,
+                startService = { launchCaptureService(serviceIntent) },
+                stopService = {
+                    if (ScreenCaptureService.instance?.hasActiveRecordingWork() != true) {
+                        stopService(serviceIntent)
+                    }
+                },
+                isServiceReady = { ScreenCaptureService.instance != null },
+                onServiceReady = { viewModel.startPreparedStream(resultCode, data) },
+                onPreparationFailed = { message, isError ->
+                    viewModel.preparationFailed(message, isError = isError)
+                    if (isError) {
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
+                },
+                delayStep = { delay(SERVICE_START_POLL_MS) },
+                maxAttempts = SERVICE_START_ATTEMPTS,
+            )
         }
     }
 
     private fun startCaptureServiceForRecording(resultCode: Int?, data: Intent?) {
         val serviceIntent = createCaptureServiceIntent()
-        launchCaptureService(serviceIntent)
-
         lifecycleScope.launch {
-            repeat(SERVICE_START_ATTEMPTS) {
-                if (ScreenCaptureService.instance != null) {
+            runPreparedServiceStartup(
+                resolveEndpoints = { emptyMap() },
+                onEndpointsResolved = {},
+                startService = { launchCaptureService(serviceIntent) },
+                stopService = {
+                    val service = ScreenCaptureService.instance
+                    if (service == null || !service.isStreaming()) {
+                        stopService(serviceIntent)
+                    }
+                },
+                isServiceReady = { ScreenCaptureService.instance != null },
+                onServiceReady = {
                     viewModel.startPreparedRecording(applicationContext, resultCode, data)
-                    return@launch
-                }
-                delay(SERVICE_START_POLL_MS)
-            }
-            viewModel.recordingPreparationFailed("Failed to start recording service")
-            stopService(serviceIntent)
-            Toast.makeText(this@MainActivity, "Failed to start recording service", Toast.LENGTH_SHORT).show()
+                },
+                onPreparationFailed = { message, isError ->
+                    viewModel.recordingPreparationFailed(message, isError = isError)
+                    if (isError) {
+                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    }
+                },
+                delayStep = { delay(SERVICE_START_POLL_MS) },
+                maxAttempts = SERVICE_START_ATTEMPTS,
+                failureMessage = "Failed to start recording service",
+                cancelledMessage = "Recording preparation was cancelled",
+            )
         }
     }
 
@@ -1513,4 +1532,77 @@ internal fun nextCameraSource(
     if (cameras.isEmpty()) return null
     val currentIndex = cameras.indexOf(current)
     return if (currentIndex < 0) cameras.first() else cameras[(currentIndex + 1) % cameras.size]
+}
+
+/**
+ * Coordinates endpoint resolution, foreground service startup, and polling for
+ * [ScreenCaptureService] handoff while ensuring any failure, timeout, or
+ * coroutine cancellation recovers preparation state and cleans up a partially
+ * started service.
+ */
+internal suspend fun runPreparedServiceStartup(
+    resolveEndpoints: suspend () -> Map<DestinationType, String>,
+    onEndpointsResolved: (Map<DestinationType, String>) -> Unit,
+    startService: () -> Unit,
+    stopService: () -> Unit,
+    isServiceReady: () -> Boolean,
+    onServiceReady: () -> Unit,
+    onPreparationFailed: (message: String, isError: Boolean) -> Unit,
+    delayStep: suspend () -> Unit,
+    maxAttempts: Int,
+    failureMessage: String = "Failed to start streaming service",
+    cancelledMessage: String = "Streaming preparation was cancelled",
+) {
+    var serviceStarted = false
+    try {
+        val endpoints = try {
+            resolveEndpoints()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            onPreparationFailed(error.message ?: "Could not prepare connected accounts", true)
+            return
+        }
+        onEndpointsResolved(endpoints)
+
+        try {
+            startService()
+            serviceStarted = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            onPreparationFailed(
+                error.message?.takeIf(String::isNotBlank) ?: failureMessage,
+                true,
+            )
+            return
+        }
+
+        repeat(maxAttempts) {
+            if (isServiceReady()) {
+                try {
+                    onServiceReady()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Throwable) {
+                    runCatching { stopService() }
+                    onPreparationFailed(
+                        error.message?.takeIf(String::isNotBlank) ?: failureMessage,
+                        true,
+                    )
+                }
+                return
+            }
+            delayStep()
+        }
+
+        runCatching { stopService() }
+        onPreparationFailed(failureMessage, true)
+    } catch (cancelled: CancellationException) {
+        if (serviceStarted) {
+            runCatching { stopService() }
+        }
+        onPreparationFailed(cancelledMessage, false)
+        throw cancelled
+    }
 }

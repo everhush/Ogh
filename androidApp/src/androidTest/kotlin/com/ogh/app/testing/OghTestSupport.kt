@@ -35,18 +35,23 @@ import org.junit.runners.model.Statement
  * JUnit rule that grants required media permissions, initializes [OghDeviceDriver],
  * and runs every teardown step independently so one cleanup failure never skips another.
  */
-class OghTestRule : TestRule {
+class OghTestRule(
+    grantRecordAudio: Boolean = false,
+) : TestRule {
 
     internal lateinit var driver: OghDeviceDriver
         private set
     var scenario: ActivityScenario<MainActivity>? = null
 
-    private val permissionRule: GrantPermissionRule =
+    private val permissionRule: GrantPermissionRule = buildList {
+        add(Manifest.permission.CAMERA)
+        if (grantRecordAudio) add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            GrantPermissionRule.grant(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            GrantPermissionRule.grant(Manifest.permission.CAMERA)
+            add(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }.let { permissions ->
+        GrantPermissionRule.grant(*permissions.toTypedArray())
+    }
 
     private val lifecycleRule = object : ExternalResource() {
         override fun before() {
@@ -90,8 +95,13 @@ internal class OghDeviceDriver {
         StreamingProvider.entries.forEach(tokenManager::removeAccount)
     }
 
-    /** Seeds silent settings (audio off avoids RECORD_AUDIO / extra projection prompts). */
-    fun seedSettings(source: VideoSource, lockOrientation: Boolean = true) {
+    /** Seeds test video/audio settings while leaving destinations untouched. */
+    fun seedSettings(
+        source: VideoSource,
+        lockOrientation: Boolean = true,
+        enableMicrophone: Boolean = false,
+        enableSystemAudio: Boolean = false,
+    ) {
         runBlocking {
             SettingsRepository(targetContext).save(
                 AppSettings(
@@ -105,8 +115,8 @@ internal class OghDeviceDriver {
                         pauseImageUri = null,
                     ),
                     audioSettings = AudioSettings(
-                        enableMicrophone = false,
-                        enableSystemAudio = false,
+                        enableMicrophone = enableMicrophone,
+                        enableSystemAudio = enableSystemAudio,
                         bitrate = 128_000,
                         sampleRate = 44_100,
                         stereo = false,
@@ -118,24 +128,33 @@ internal class OghDeviceDriver {
 
     fun seedDestinations(vararg sinks: LocalRtmpSink) {
         require(sinks.isNotEmpty())
+        seedRawDestinations(
+            sinks.mapIndexed { i, sink ->
+                Destination(
+                    id = "instrumented-$i",
+                    name = "Test ${i + 1}",
+                    rtmpUrl = sink.url,
+                    streamKey = sink.streamKey,
+                    enabled = true,
+                    colorHex = Destination.DEFAULT_COLOR_HEX,
+                )
+            },
+        )
+    }
+
+    fun seedEmptyDestinations() {
+        SecureDestinationStorage(targetContext).save(emptyList())
+    }
+
+    fun seedRawDestinations(destinations: List<Destination>) {
         val storage = SecureDestinationStorage(targetContext)
-        val expected = sinks.mapIndexed { i, sink ->
-            Destination(
-                id = "instrumented-$i",
-                name = "Test ${i + 1}",
-                rtmpUrl = sink.url,
-                streamKey = sink.streamKey,
-                enabled = true,
-                colorHex = Destination.DEFAULT_COLOR_HEX,
-            )
-        }
-        storage.save(expected)
+        storage.save(destinations)
         val persisted = storage.load()
         check(
             persisted.map { Triple(it.rtmpUrl, it.streamKey, it.enabled) } ==
-                expected.map { Triple(it.rtmpUrl, it.streamKey, it.enabled) },
+                destinations.map { Triple(it.rtmpUrl, it.streamKey, it.enabled) },
         ) {
-            "Persisted test destinations mismatch: expected=${expected.map { it.rtmpUrl }} got=${persisted.map { it.rtmpUrl }}"
+            "Persisted test destinations mismatch: expected=${destinations.map { it.rtmpUrl }} got=${persisted.map { it.rtmpUrl }}"
         }
     }
 
@@ -149,6 +168,15 @@ internal class OghDeviceDriver {
 
     fun launchMainActivity(): ActivityScenario<MainActivity> =
         ActivityScenario.launch(MainActivity::class.java)
+
+    fun openStreamTab(timeoutMs: Long = 15_000) {
+        if (!hasText("Record") && hasText("Stream")) {
+            clickText("Stream", timeoutMs = timeoutMs)
+        }
+        assertAwait(waitForText("Record", timeoutMs = timeoutMs)) {
+            "Stream screen never appeared. Visible: ${visibleTexts()}"
+        }
+    }
 
     fun hasText(text: String, ignoreCase: Boolean = false): Boolean =
         findObject(text, ignoreCase) != null
@@ -190,6 +218,35 @@ internal class OghDeviceDriver {
     private fun hasActiveUi(): Boolean =
         hasText("Preparing…") || hasText("Stop") || hasText("Hide Video")
 
+    fun startRecording(timeoutMs: Long = 30_000) {
+        var clicked = false
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (clicked && isServiceRecording() && hasText("Stop Rec")) return
+            if (!clicked && hasText("Record")) {
+                if (runCatching { clickText("Record", timeoutMs = 2_000) }.isSuccess) clicked = true
+            }
+            repeat(8) {
+                if (clicked && isServiceRecording() && hasText("Stop Rec")) return
+                Thread.sleep(100)
+            }
+        }
+        throw AssertionError(
+            "Recording never reached active state (clicked=$clicked). Visible: ${visibleTexts()}",
+        )
+    }
+
+    fun stopRecording(timeoutMs: Long = 30_000) {
+        clickText("Stop Rec", timeoutMs = timeoutMs)
+        assertAwait(
+            awaitUntil(timeoutMs, pollMs = 150) {
+                !isServiceRecording() && !hasRecordingWork() && hasText("Record")
+            },
+        ) {
+            "Recording did not finish saving cleanly. Visible: ${visibleTexts()}"
+        }
+    }
+
     fun stopStream(timeoutMs: Long = 30_000) {
         clickText("Stop", timeoutMs = timeoutMs)
         clickText("End Stream", timeoutMs = timeoutMs)
@@ -204,6 +261,24 @@ internal class OghDeviceDriver {
         var streaming = false
         instrumentation.runOnMainSync { streaming = ScreenCaptureService.instance?.isStreaming() == true }
         return streaming
+    }
+
+    fun isServiceRecording(): Boolean {
+        var recording = false
+        instrumentation.runOnMainSync { recording = ScreenCaptureService.instance?.isRecording() == true }
+        return recording
+    }
+
+    fun hasRecordingWork(): Boolean {
+        var work = false
+        instrumentation.runOnMainSync { work = ScreenCaptureService.instance?.hasActiveRecordingWork() == true }
+        return work
+    }
+
+    fun serviceSnapshot(): ScreenCaptureService.SessionSnapshot? {
+        var snapshot: ScreenCaptureService.SessionSnapshot? = null
+        instrumentation.runOnMainSync { snapshot = ScreenCaptureService.instance?.snapshot() }
+        return snapshot
     }
 
     fun clickText(text: String, timeoutMs: Long = 20_000, ignoreCase: Boolean = false) {

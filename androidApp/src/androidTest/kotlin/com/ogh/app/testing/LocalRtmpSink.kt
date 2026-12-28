@@ -33,6 +33,7 @@ import kotlin.math.min
  */
 class LocalRtmpSink(
     val streamKey: String = "test-key",
+    bindPort: Int = 0,
 ) : Closeable {
 
     data class VideoFrame(
@@ -58,7 +59,7 @@ class LocalRtmpSink(
 
     private val serverSocket = ServerSocket().apply {
         reuseAddress = true
-        bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+        bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), bindPort))
     }
     val port: Int = serverSocket.localPort
     val url: String = "rtmp://127.0.0.1:$port/live"

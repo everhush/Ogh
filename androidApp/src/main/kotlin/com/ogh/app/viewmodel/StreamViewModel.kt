@@ -35,6 +35,7 @@ import com.ogh.shared.domain.VideoSource
 import com.ogh.shared.ui.RecordingsUiState
 import com.ogh.shared.validation.RtmpValidator
 import com.pedro.common.ConnectChecker
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -46,6 +47,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Level
@@ -123,11 +126,8 @@ class StreamViewModel(
     private var recordingsLoadGeneration: Long = 0L
     private var providerEndpoints: Map<DestinationType, String> = emptyMap()
     private var settingsSnapshot = AppSettings()
-    private data class PendingSave(val revision: Long, val settings: AppSettings)
-    private data class SaveOutcome(val revision: Long, val succeeded: Boolean)
-    private var latestSettingsRevision = 0L
-    private val saveOutcome = MutableStateFlow(SaveOutcome(revision = 0L, succeeded = true))
-    private val settingsSaveRequests = Channel<PendingSave>(Channel.CONFLATED)
+    private val settingsSaveMutex = Mutex()
+    private val settingsSaveRequests = Channel<Unit>(Channel.CONFLATED)
     private var stopRequested = false
 
     val isConfigurationLocked: Boolean
@@ -144,9 +144,18 @@ class StreamViewModel(
             viewModelScope.launch {
                 applySettingsSnapshot(settingsStore.load())
                 _settingsLoaded.value = true
-                for ((revision, snapshot) in settingsSaveRequests) {
-                    val succeeded = runCatching { settingsStore.save(snapshot) }.isSuccess
-                    saveOutcome.value = SaveOutcome(revision, succeeded)
+                while (true) {
+                    settingsSaveRequests.receiveCatching().getOrNull() ?: break
+                    settingsSaveMutex.withLock {
+                        val snapshot = settingsSnapshot
+                        try {
+                            settingsStore.save(snapshot)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            // Keep ViewModel usable if persistence transiently fails.
+                        }
+                    }
                 }
             }
         }
@@ -286,12 +295,43 @@ class StreamViewModel(
         persistSettings()
     }
 
-    /** Persists a custom recording folder URI (or null for default) and awaits durable save. */
+    /**
+     * Persists a custom recording folder URI (or null for default) before committing it
+     * in memory, so a failed save preserves the previous durable folder and grant.
+     */
     suspend fun updateRecordingFolderUri(uri: String?): Boolean {
         if (isConfigurationLocked) return false
-        _videoSettings.value = _videoSettings.value.copy(recordingFolderUri = uri)
-        val targetRevision = persistSettings()
-        return saveOutcome.first { it.revision >= targetRevision }.succeeded
+        _settingsLoaded.first { it }
+        return settingsSaveMutex.withLock {
+            if (isConfigurationLocked) return@withLock false
+            val candidateVideo = _videoSettings.value.copy(recordingFolderUri = uri)
+            val candidateSnapshot = settingsSnapshot.copy(
+                videoSettings = candidateVideo,
+                audioSettings = _audioSettings.value,
+                streamMetadata = _streamMetadata.value,
+            )
+            val succeeded = if (settingsStore == null) {
+                true
+            } else {
+                try {
+                    settingsStore.save(candidateSnapshot)
+                    true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            if (succeeded) {
+                _videoSettings.update { it.copy(recordingFolderUri = uri) }
+                settingsSnapshot = settingsSnapshot.copy(
+                    videoSettings = _videoSettings.value,
+                    audioSettings = _audioSettings.value,
+                    streamMetadata = _streamMetadata.value,
+                )
+            }
+            succeeded
+        }
     }
 
     private fun applySettingsSnapshot(settings: AppSettings) {
@@ -301,20 +341,16 @@ class StreamViewModel(
         _streamMetadata.value = settings.streamMetadata
     }
 
-    private fun persistSettings(): Long {
-        val revision = ++latestSettingsRevision
+    private fun persistSettings() {
         val snapshot = settingsSnapshot.copy(
             videoSettings = _videoSettings.value,
             audioSettings = _audioSettings.value,
             streamMetadata = _streamMetadata.value,
         )
         settingsSnapshot = snapshot
-        if (settingsStore == null) {
-            saveOutcome.value = SaveOutcome(revision, succeeded = true)
-        } else {
-            settingsSaveRequests.trySend(PendingSave(revision, snapshot))
+        if (settingsStore != null) {
+            settingsSaveRequests.trySend(Unit)
         }
-        return revision
     }
 
     // --- Streaming ---
@@ -328,13 +364,11 @@ class StreamViewModel(
         if (!_settingsLoaded.value) return "Settings are still loading. Try again in a moment."
         val enabled = destinationRepository.getEnabledDestinations()
         if (enabled.isEmpty()) return "No enabled destinations. Add at least one destination."
+        if (_recordingState.value == RecordingState.PREPARING) {
+            return "Wait for recording to finish preparing"
+        }
         if (_recordingState.value == RecordingState.SAVING) {
             return "Wait for recording to finish saving"
-        }
-        if (_recordingState.value.isActive &&
-            ScreenCaptureService.instance?.hasEndedStreamAttempt() == true
-        ) {
-            return RESTART_RTMP_WHILE_RECORDING_MESSAGE
         }
         return null
     }
@@ -345,12 +379,6 @@ class StreamViewModel(
         if (_recordingState.value == RecordingState.PREPARING ||
             _recordingState.value == RecordingState.SAVING
         ) {
-            return false
-        }
-        if (_recordingState.value.isActive &&
-            ScreenCaptureService.instance?.hasEndedStreamAttempt() == true
-        ) {
-            _statusMessage.value = RESTART_RTMP_WHILE_RECORDING_MESSAGE
             return false
         }
         _streamState.value = StreamState.PREPARING
@@ -389,8 +417,7 @@ class StreamViewModel(
             return
         }
         val service = ScreenCaptureService.instance ?: run {
-            _streamState.value = StreamState.ERROR
-            _statusMessage.value = "Service not available"
+            preparationFailed("Service not available")
             log(Subsystems.SERVICE, LogLevel.ERROR, "ScreenCaptureService instance is null")
             return
         }
@@ -404,54 +431,54 @@ class StreamViewModel(
         val targets = enabledStreamTargets()
         val endpoints = targets.map(PlannedEndpoint::endpoint)
         if (endpoints.isEmpty()) {
-            _streamState.value = StreamState.ERROR
-            _statusMessage.value = "No stream endpoints are available"
+            preparationFailed("No stream endpoints are available")
             service.abortPreparation()
             return
         }
 
-        // RootEncoder's MultiStream creates one RTMP client per enabled destination.
-        // If a local recording already owns a pipeline whose RTMP attempt ended or whose
-        // destination count differs, reject cleanly without disrupting the recording.
-        if (!service.configureDestinations(endpoints.size)) {
-            val message = if (service.hasEndedStreamAttempt()) {
-                RESTART_RTMP_WHILE_RECORDING_MESSAGE
-            } else {
-                "Stop recording to change destinations"
+        try {
+            if (!service.configureDestinations(endpoints.size)) {
+                preparationFailed("Wait for recording to finish saving")
+                service.abortPreparation()
+                return
             }
-            preparationFailed(message)
-            return
-        }
 
-        val prepared = service.prepareStream(
-            resultCode,
-            data,
-            _videoSettings.value,
-            _audioSettings.value,
-        )
-        if (!prepared) {
-            _streamState.value = StreamState.ERROR
-            _statusMessage.value = "Failed to prepare capture source"
-            log(Subsystems.ENCODER, LogLevel.ERROR, "Failed to prepare stream encoders")
-            service.abortPreparation()
-            return
-        }
+            val prepared = service.prepareStream(
+                resultCode,
+                data,
+                _videoSettings.value,
+                _audioSettings.value,
+            )
+            if (!prepared) {
+                preparationFailed("Failed to prepare capture source")
+                log(Subsystems.ENCODER, LogLevel.ERROR, "Failed to prepare stream encoders")
+                service.abortPreparation()
+                return
+            }
 
-        log(
-            Subsystems.RTMP,
-            LogLevel.INFO,
-            "Starting stream to ${endpoints.size} enabled destination(s)",
-        )
-        streamStartTimeMs = System.currentTimeMillis()
+            log(
+                Subsystems.RTMP,
+                LogLevel.INFO,
+                "Starting stream to ${endpoints.size} enabled destination(s)",
+            )
+            streamStartTimeMs = System.currentTimeMillis()
 
-        service.bindDestinationStatusListener(
-            destinationStatusListenerFor(targets.map(PlannedEndpoint::destinationId)),
-        )
+            service.bindDestinationStatusListener(
+                destinationStatusListenerFor(targets.map(PlannedEndpoint::destinationId)),
+            )
 
-        if (!service.startStreams(endpoints)) {
+            if (!service.startStreams(endpoints)) {
+                streamStartTimeMs = 0
+                preparationFailed("Failed to start all stream destinations")
+                service.abortPreparation()
+            }
+        } catch (error: Exception) {
             streamStartTimeMs = 0
-            preparationFailed("Failed to start all stream destinations")
-            service.abortPreparation()
+            preparationFailed(
+                error.message?.takeIf(String::isNotBlank) ?: "Failed to prepare capture source",
+            )
+            log(Subsystems.SERVICE, LogLevel.ERROR, "Unexpected failure during stream preparation")
+            runCatching { service.abortPreparation() }
         }
     }
 
@@ -543,13 +570,28 @@ class StreamViewModel(
                     enabledDestinationCount = destCount,
                 )
                 if (startError != null) {
-                    recordingPreparationFailed(startError)
+                    if (generation == recordingGeneration) {
+                        recordingPreparationFailed(startError)
+                    }
                 } else {
                     recordingHasAudioTrack = service.hasRecordingAudioTrack()
                     if (_recordingState.value == RecordingState.PREPARING) {
                         _recordingState.value = RecordingState.STARTING
                         _recordingStatusMessage.value = "Starting recording…"
                     }
+                }
+            } catch (cancelled: CancellationException) {
+                if (generation == recordingGeneration &&
+                    _recordingState.value == RecordingState.PREPARING
+                ) {
+                    recordingPreparationFailed("Recording cancelled", isError = false)
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                if (generation == recordingGeneration) {
+                    recordingPreparationFailed(
+                        error.message?.takeIf(String::isNotBlank) ?: "Could not start recording",
+                    )
                 }
             } finally {
                 val leftover = unownedHandle.getAndSet(null)
@@ -1021,7 +1063,6 @@ class StreamViewModel(
     private companion object {
         const val CONFIGURATION_LOCKED_MESSAGE = "Stop streaming to change setup."
         const val RECORDING_LOCKED_MESSAGE = "Stop recording to change setup."
-        const val RESTART_RTMP_WHILE_RECORDING_MESSAGE = "Stop recording before starting a new broadcast"
         const val RECORDING_TICK_MS = 1_000L
         val LOGGER: Logger = Logger.getLogger(StreamViewModel::class.java.name)
     }
