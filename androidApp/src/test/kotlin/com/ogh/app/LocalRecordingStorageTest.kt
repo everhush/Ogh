@@ -1,0 +1,429 @@
+package com.ogh.app
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import com.ogh.shared.domain.RecordingPolicy
+import com.ogh.shared.domain.StorageCheck
+import com.pedro.common.AudioCodec
+import com.pedro.common.VideoCodec
+import com.pedro.library.base.recording.RecordController
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.FileDescriptor
+import java.nio.ByteBuffer
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class LocalRecordingStorageTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun openRecordingHandle_api29Default_usesMediaStore() {
+        val bridge = FakeStorageBridge(tempFolder.root)
+        val result = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = null,
+            sdkInt = 34,
+            timestamp = "2026-04-01_12-00-00",
+        )
+        val handle = result.getOrThrow()
+        assertEquals("content://media/video/1", handle.mediaStoreUri)
+        assertNull(handle.safUri)
+        assertNull(handle.stagingFile)
+        assertEquals("Ogh_2026-04-01_12-00-00.mp4", handle.displayName)
+    }
+
+    @Test
+    fun openRecordingHandle_api28Default_reservesUniqueLegacyFileOnCollision() {
+        val bridge = FakeStorageBridge(tempFolder.root)
+        val first = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = null,
+            sdkInt = 28,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+        val second = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = null,
+            sdkInt = 28,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+
+        assertEquals("Ogh_2026-04-01_12-00-00.mp4", first.displayName)
+        assertEquals("Ogh_2026-04-01_12-00-00_1.mp4", second.displayName)
+        assertTrue(first.legacyFile!!.exists())
+        assertTrue(second.legacyFile!!.exists())
+    }
+
+    @Test
+    fun openRecordingHandle_safApi26Seekable_usesDirectDescriptor() {
+        val bridge = FakeStorageBridge(tempFolder.root, descriptorSeekable = true)
+        val handle = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 26,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+
+        assertEquals("content://saf/doc/1", handle.safUri)
+        assertNull(handle.stagingFile)
+        assertFalse(handle.isUsingStaging)
+    }
+
+    @Test
+    fun openRecordingHandle_safApi24_usesStagingFile() {
+        val bridge = FakeStorageBridge(tempFolder.root, descriptorSeekable = false)
+        val handle = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 24,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+
+        assertEquals("content://saf/doc/1", handle.safUri)
+        assertTrue(handle.isUsingStaging)
+        assertTrue(handle.stagingFile!!.exists())
+    }
+
+    @Test
+    fun openRecordingHandle_safUnseekableOnApi29_fallsBackToStaging() {
+        val bridge = FakeStorageBridge(tempFolder.root, descriptorSeekable = false)
+        val handle = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 29,
+            timestamp = "2026-04-01_12-00-00",
+        ).getOrThrow()
+
+        assertTrue(handle.isUsingStaging)
+        assertTrue(handle.stagingFile!!.exists())
+    }
+
+    @Test
+    fun openRecordingHandle_lowPrimarySpace_failsFast() {
+        val bridge = FakeStorageBridge(
+            tempFolder.root,
+            primaryBytes = RecordingPolicy.MIN_START_FREE_BYTES - 1L,
+        )
+        val result = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = null,
+            sdkInt = 34,
+            timestamp = "2026-04-01_12-00-00",
+        )
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun openRecordingHandle_safUnmeasuredSpace_isAllowed() {
+        val bridge = FakeStorageBridge(tempFolder.root, safBytes = null)
+        val result = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 30,
+            timestamp = "2026-04-01_12-00-00",
+        )
+        assertTrue(result.isSuccess)
+    }
+
+    @Test
+    fun openRecordingHandle_safLowSpace_isRejected() {
+        val bridge = FakeStorageBridge(
+            tempFolder.root,
+            safBytes = RecordingPolicy.MIN_START_FREE_BYTES - 1L,
+        )
+        val result = LocalRecordingStorage.openRecordingHandle(
+            bridge = bridge,
+            folderUri = "content://tree/custom",
+            sdkInt = 30,
+            timestamp = "2026-04-01_12-00-00",
+        )
+        assertTrue(result.isFailure)
+    }
+
+    @Test
+    fun checkActiveStorage_returnsLowBytesForStagingFile() {
+        val bridge = FakeStorageBridge(
+            tempFolder.root,
+            directoryBytes = RecordingPolicy.MIN_ACTIVE_FREE_BYTES - 1024L,
+        )
+        val staging = File(bridge.stagingDirectory(), "test.mp4").apply {
+            parentFile?.mkdirs()
+            writeText("data")
+        }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/1",
+            stagingFile = staging,
+            filePath = staging.absolutePath,
+            displayName = "test.mp4",
+        )
+        val check = LocalRecordingStorage.checkActiveStorage(bridge, handle)
+        assertIs<StorageCheck.Available>(check)
+        assertFalse(RecordingPolicy.hasSufficientSpaceWhileRecording(check))
+    }
+
+    @Test
+    fun finalize_withoutMuxedFrames_discardsAndDeletesArtifacts() {
+        val bridge = FakeStorageBridge(tempFolder.root)
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            mediaStoreUri = "content://media/video/1",
+            filePath = "content://media/video/1",
+            displayName = "empty.mp4",
+            hasMuxedFrames = false,
+        )
+        val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 34)
+        assertIs<FinalizeResult.Discarded>(result)
+        assertEquals(listOf("content://media/video/1"), bridge.deletedMediaStoreUris)
+    }
+
+    @Test
+    fun finalize_invalidMp4_discardsAndDeletesTarget() {
+        val bridge = FakeStorageBridge(tempFolder.root, validMp4 = false)
+        val legacyFile = File(tempFolder.root, "bad.mp4").apply { writeText("corrupt") }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            legacyFile = legacyFile,
+            filePath = legacyFile.absolutePath,
+            displayName = "bad.mp4",
+            hasMuxedFrames = true,
+        )
+        val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 28)
+        assertIs<FinalizeResult.Discarded>(result)
+        assertFalse(legacyFile.exists())
+    }
+
+    @Test
+    fun finalize_mediaStoreClearPendingReturnsZero_reportsPublicationFailed() {
+        val bridge = FakeStorageBridge(tempFolder.root, clearPendingUpdatedRows = 0)
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            mediaStoreUri = "content://media/video/99",
+            filePath = "content://media/video/99",
+            displayName = "stuck.mp4",
+            hasMuxedFrames = true,
+        )
+        val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 34)
+        assertIs<FinalizeResult.PublicationFailed>(result)
+        assertTrue(bridge.deletedMediaStoreUris.isEmpty())
+    }
+
+    @Test
+    fun finalize_safCopyFailure_retainsStagingFileAndQueuesRetry() {
+        val bridge = FakeStorageBridge(tempFolder.root, safCopyFails = true)
+        val staging = File(bridge.stagingDirectory(), "staged.mp4").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/7",
+            stagingFile = staging,
+            filePath = staging.absolutePath,
+            displayName = "staged.mp4",
+            hasMuxedFrames = true,
+        )
+        val store = InMemoryPendingStore()
+        val queue = PendingPublicationQueue(store)
+
+        val result = LocalRecordingStorage.finalizeRecordingHandle(bridge, handle, sdkInt = 25)
+        queue.recordIfFailed(result)
+
+        assertIs<FinalizeResult.PublicationFailed>(result)
+        assertTrue(staging.exists())
+        assertEquals(setOf(staging.absolutePath), queue.protectedStagingPaths())
+        assertEquals(1, store.savedSnapshots.last().size)
+    }
+
+    @Test
+    fun sweepOrphanedStagingFiles_skipsProtectedPaths() {
+        val bridge = FakeStorageBridge(tempFolder.root)
+        val dir = bridge.stagingDirectory().apply { mkdirs() }
+        val active = File(dir, "active.mp4").apply { writeText("keep") }
+        val queued = File(dir, "queued.mp4").apply { writeText("keep") }
+        val orphan = File(dir, "orphan.mp4").apply { writeText("delete") }
+
+        LocalRecordingStorage.sweepOrphanedStagingFiles(
+            bridge = bridge,
+            protectedPaths = setOf(active.absolutePath, queued.absolutePath),
+        )
+
+        assertTrue(active.exists())
+        assertTrue(queued.exists())
+        assertFalse(orphan.exists())
+    }
+
+    @Test
+    fun pendingPublicationQueue_serializesRetryRemoval() {
+        val store = InMemoryPendingStore()
+        val queue = PendingPublicationQueue(store)
+        val handleA = LocalRecordingHandle(
+            descriptor = null,
+            mediaStoreUri = "content://media/video/1",
+            filePath = "content://media/video/1",
+            displayName = "a.mp4",
+            hasMuxedFrames = true,
+        )
+        val handleB = handleA.copy(mediaStoreUri = "content://media/video/2", filePath = "content://media/video/2", displayName = "b.mp4")
+        queue.recordIfFailed(FinalizeResult.PublicationFailed(handleA, "fail"))
+        queue.recordIfFailed(FinalizeResult.PublicationFailed(handleB, "fail"))
+
+        val batch = queue.acquireRetryBatch()
+        assertEquals(2, batch.size)
+        assertTrue(queue.acquireRetryBatch().isEmpty())
+
+        queue.finishRetry(handleA, remove = true)
+        assertEquals(listOf(handleB), queue.snapshotPending())
+        assertEquals(listOf(handleB), store.savedSnapshots.last())
+    }
+
+    @Test
+    fun fdAwareRecordController_keepsIsRunningTrueDuringAsyncStopWindow() {
+        val delegate = FakeRecordController()
+        val controller = FdAwareRecordController(delegate)
+        var runningDuringDelegateStop = false
+        delegate.onStopRecord = {
+            runningDuringDelegateStop = controller.isRunning()
+        }
+
+        controller.startRecord(
+            path = "/tmp/test.mp4",
+            listener = null,
+            tracks = RecordController.RecordTracks.ALL,
+        )
+        assertTrue(controller.isRunning())
+
+        controller.markStopPending()
+        assertTrue(controller.isRunning())
+
+        controller.stopRecord()
+        assertTrue(runningDuringDelegateStop)
+        assertTrue(controller.isRunning())
+
+        controller.clearStopPending()
+        assertFalse(controller.isRunning())
+    }
+}
+
+private class FakeRecordController : RecordController {
+    private var running = false
+    private var videoCodec = VideoCodec.H264
+    private var audioCodec = AudioCodec.AAC
+    var onStopRecord: (() -> Unit)? = null
+
+    override fun startRecord(
+        path: String,
+        listener: RecordController.Listener?,
+        tracks: RecordController.RecordTracks,
+    ) {
+        running = true
+    }
+
+    override fun startRecord(
+        fd: FileDescriptor,
+        listener: RecordController.Listener?,
+        tracks: RecordController.RecordTracks,
+    ) {
+        running = true
+    }
+
+    override fun stopRecord() {
+        running = false
+        onStopRecord?.invoke()
+    }
+
+    override fun recordVideo(videoBuffer: ByteBuffer, videoInfo: MediaCodec.BufferInfo) = Unit
+    override fun recordAudio(audioBuffer: ByteBuffer, audioInfo: MediaCodec.BufferInfo) = Unit
+    override fun setVideoFormat(videoFormat: MediaFormat) = Unit
+    override fun setAudioFormat(audioFormat: MediaFormat) = Unit
+    override fun resetFormats() = Unit
+    override fun isRunning(): Boolean = running
+    override fun isRecording(): Boolean = running
+    override fun setVideoCodec(videoCodec: VideoCodec) {
+        this.videoCodec = videoCodec
+    }
+    override fun setAudioCodec(audioCodec: AudioCodec) {
+        this.audioCodec = audioCodec
+    }
+    override fun pauseRecord() = Unit
+    override fun resumeRecord() = Unit
+    override fun updateInfo(videoCodec: VideoCodec, audioCodec: AudioCodec) {
+        this.videoCodec = videoCodec
+        this.audioCodec = audioCodec
+    }
+    override fun getVideoCodec(): VideoCodec = videoCodec
+    override fun getAudioCodec(): AudioCodec = audioCodec
+    override fun setRequestKeyFrame(requestKeyFrame: RecordController.RequestKeyFrame?) = Unit
+    override fun getStatus(): RecordController.Status =
+        if (running) RecordController.Status.RECORDING else RecordController.Status.STOPPED
+}
+
+private class InMemoryPendingStore : PendingPublicationStore {
+    val savedSnapshots = mutableListOf<List<LocalRecordingHandle>>()
+    override fun load(): List<LocalRecordingHandle> = emptyList()
+    override fun save(handles: List<LocalRecordingHandle>) {
+        savedSnapshots += handles
+    }
+}
+
+private class FakeDescriptor : RecordingDescriptor {
+    override val fileDescriptor: FileDescriptor? = null
+    override fun close() = Unit
+}
+
+private class FakeStorageBridge(
+    private val root: File,
+    private val primaryBytes: Long = 200L * 1024L * 1024L,
+    private val directoryBytes: Long = 200L * 1024L * 1024L,
+    private val safBytes: Long? = 200L * 1024L * 1024L,
+    private val descriptorSeekable: Boolean = true,
+    private val validMp4: Boolean = true,
+    private val clearPendingUpdatedRows: Int = 1,
+    private val safCopyFails: Boolean = false,
+) : RecordingStorageBridge {
+    val deletedMediaStoreUris = mutableListOf<String>()
+    val deletedSafUris = mutableListOf<String>()
+    private var nextSafId = 1
+    private var nextMediaId = 1
+
+    override fun probeSafDirectoryBytes(folderUri: String): Long? = safBytes
+    override fun probeFileDescriptorBytes(fd: FileDescriptor): Long? = safBytes
+    override fun isDescriptorSeekable(descriptor: RecordingDescriptor): Boolean = descriptorSeekable
+    override fun validatePlayableMp4(handle: LocalRecordingHandle): Boolean = validMp4
+    override fun availableBytesForDirectory(dir: File): Long = directoryBytes
+    override fun primaryMoviesAvailableBytes(): Long = primaryBytes
+    override fun legacyMoviesOghDirectory(): File = File(root, "Movies/Ogh")
+    override fun stagingDirectory(): File = File(root, "staging")
+    override fun createSafDocument(folderUri: String, fileName: String, mimeType: String): String =
+        "content://saf/doc/${nextSafId++}"
+
+    override fun openSafDescriptor(uri: String): RecordingDescriptor = FakeDescriptor()
+    override fun createMediaStoreVideo(
+        fileName: String,
+        mimeType: String,
+        relativeDir: String,
+    ): Pair<String, RecordingDescriptor> = "content://media/video/${nextMediaId++}" to FakeDescriptor()
+
+    override fun clearMediaStorePending(uri: String): Int = clearPendingUpdatedRows
+    override fun copyFileToSaf(source: File, destinationUri: String): Long {
+        if (safCopyFails) error("SAF write failed")
+        return source.length()
+    }
+
+    override fun scanLegacyFile(file: File, mimeType: String) = Unit
+    override fun deleteMediaStore(uri: String) {
+        deletedMediaStoreUris += uri
+    }
+
+    override fun deleteSafDocument(uri: String) {
+        deletedSafUris += uri
+    }
+}

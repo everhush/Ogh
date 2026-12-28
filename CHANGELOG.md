@@ -21,9 +21,21 @@ Notable user-visible changes are recorded here. The format follows
 - Direct YouTube, Twitch, and manual RTMP onboarding when no destination exists.
 - A centered single-stroke triangular spiral/play logo in a pink-purple
   gradient.
+- On-device local MP4 recording on the single capture/encoding pipeline
+  (standalone with zero destinations or alongside RTMP in either Live→Record
+  or Record→Go Live order), with independent recording status and timer,
+  selectable output folder (`Movies/Ogh` default or custom SAF folder), low-
+  storage protection, and automatic playability checks/cleanup.
+- A local-only **Recordings** archive screen under **Settings** to browse,
+  refresh, play (via `FileProvider` on API 24–28 and content URIs on API 29+),
+  and delete saved MP4 recordings with confirmation.
 
 ### Changed
 
+- Kept **Settings** as the initial screen on fresh install while allowing
+  navigation to the **Stream** tab with zero destinations so local recording
+  works without configuring an RTMP output (**Go Live** stays disabled until
+  an enabled destination exists).
 - Fixed **Stop** crashing the app when two or more destinations were enabled:
   a destination's late disconnect from the stopped session no longer reaches
   the next session.

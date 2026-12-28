@@ -232,6 +232,24 @@ class OutputSessionTrackerTest {
         assertFalse(tracker.canReuseCurrent(1))
     }
 
+    @Test
+    fun endCurrentAttempt_ignoresLateCallbacksAndPreventsReuseWhileKeepingPipelineCurrent() {
+        val outputs = tracker.startGeneration(2)
+        val pipeline = tracker.currentPipeline()!!
+        assertFalse(tracker.hasEndedCurrentAttempt())
+
+        tracker.endCurrentAttempt()
+
+        assertTrue(tracker.isCurrent(pipeline))
+        assertTrue(tracker.hasEndedCurrentAttempt())
+        assertFalse(tracker.canReuseCurrent(2))
+
+        outputs[0].onConnectionSuccess()
+        outputs[1].onDisconnect()
+        assertTrue(session.events.isEmpty())
+        assertTrue(endedPipelines.isEmpty())
+    }
+
     // --- Session-level aggregation for the current pipeline ---
 
     @Test

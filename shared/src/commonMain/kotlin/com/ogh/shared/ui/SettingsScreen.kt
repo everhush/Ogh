@@ -84,6 +84,9 @@ fun SettingsScreen(
     onAddDestination: () -> Unit,
     onNavigateAccounts: () -> Unit,
     onConnectProvider: (StreamingProvider) -> Unit,
+    onChooseRecordingFolder: () -> Unit = {},
+    onUseDefaultRecordingFolder: () -> Unit = {},
+    onNavigateRecordings: () -> Unit = {},
 ) {
     val hasDestinations = destinations.isNotEmpty()
     val enabledDestinations = destinations.count(Destination::enabled)
@@ -135,6 +138,7 @@ fun SettingsScreen(
                 } else {
                     onAddDestination
                 },
+                onNavigateRecordings = onNavigateRecordings,
             )
 
             SettingsSection(title = "Video") {
@@ -160,12 +164,40 @@ fun SettingsScreen(
                 )
                 ToggleSetting(
                     label = "Keep Screen Awake",
-                    description = "Prevent the display from sleeping during a stream",
+                    description = "Prevent the display from sleeping while streaming or recording",
                     checked = videoSettings.keepScreenAwake,
                     onChanged = {
                         onVideoSettingsChanged(videoSettings.copy(keepScreenAwake = it))
                     },
                 )
+                HorizontalDivider(color = OghColors.Outline)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Recording folder", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = if (videoSettings.recordingFolderUri == null) {
+                            "Movies/Ogh (default)"
+                        } else {
+                            "Custom local folder"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onChooseRecordingFolder) {
+                            Text("Choose Folder")
+                        }
+                        if (videoSettings.recordingFolderUri != null) {
+                            TextButton(onClick = onUseDefaultRecordingFolder) {
+                                Text("Use Default")
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Recordings stay on this device and are never uploaded.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
+                }
                 HorizontalDivider(color = OghColors.Outline)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Pause image", style = MaterialTheme.typography.bodyMedium)
@@ -315,6 +347,7 @@ private fun NavigationCard(
     enabledDestinationCount: Int,
     onNavigateAccounts: () -> Unit,
     onNavigateDestinations: () -> Unit,
+    onNavigateRecordings: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -335,6 +368,12 @@ private fun NavigationCard(
                 else -> "$enabledDestinationCount enabled of $destinationCount"
             },
             onClick = onNavigateDestinations,
+        )
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), 0.5.dp, OghColors.Outline)
+        SettingsNavigationRow(
+            label = "Recordings",
+            subtitle = "Browse saved local MP4 files",
+            onClick = onNavigateRecordings,
         )
     }
 }

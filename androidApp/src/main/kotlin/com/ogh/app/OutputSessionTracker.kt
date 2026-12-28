@@ -69,6 +69,20 @@ internal class OutputSessionTracker(
         synchronized(lock) { current = null }
     }
 
+    /**
+     * Marks the current pipeline's RTMP attempt as ended without retiring it, so
+     * late RTMP callbacks are ignored and [canReuseCurrent] returns false while an
+     * active local recording keeps the underlying encoder pipeline running.
+     */
+    fun endCurrentAttempt() {
+        synchronized(lock) { current?.ended = true }
+    }
+
+    /** Whether the current pipeline exists and its RTMP attempt has already ended. */
+    fun hasEndedCurrentAttempt(): Boolean = synchronized(lock) {
+        current?.ended == true
+    }
+
     /** The pipeline currently publishing, or null after [retire]. */
     fun currentPipeline(): Pipeline? = synchronized(lock) { current }
 

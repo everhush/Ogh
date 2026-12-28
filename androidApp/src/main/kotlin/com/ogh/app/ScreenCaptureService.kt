@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.RequiresApi
@@ -32,14 +33,21 @@ import com.pedro.encoder.input.video.CameraHelper
 import com.pedro.encoder.input.gl.render.filters.`object`.ImageObjectFilterRender
 import com.pedro.encoder.utils.gl.AspectRatioMode
 import com.pedro.encoder.utils.gl.TranslateTo
+import com.pedro.library.base.recording.RecordController
 import com.pedro.library.multiple.MultiStream
 import com.pedro.library.multiple.MultiType
 import com.ogh.shared.domain.AudioConfig
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.DestinationConnectionStatus
+import com.ogh.shared.domain.RecordingPolicy
+import com.ogh.shared.domain.RecordingState
 import com.ogh.shared.domain.VideoConfig
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Foreground service that manages screen capture and RTMP streaming.
@@ -66,6 +74,7 @@ class ScreenCaptureService : Service() {
         private const val EXTRA_USES_MEDIA_PROJECTION = "uses_media_projection"
         private const val EXTRA_USES_CAMERA = "uses_camera"
         private const val EXTRA_USES_MICROPHONE = "uses_microphone"
+        private const val STORAGE_CHECK_INTERVAL_MS = 5_000L
 
         /** Singleton reference — allows the Activity/ViewModel to communicate with the service. */
         @Volatile
@@ -84,7 +93,23 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    /** Point-in-time snapshot so a rebound Activity/ViewModel restores active session state. */
+    data class SessionSnapshot(
+        val isStreaming: Boolean,
+        val isRecording: Boolean,
+        val recordingState: RecordingState,
+        val recordingStartedElapsedMs: Long,
+        val recordingStatusMessage: String?,
+        val recordingHasAudioTrack: Boolean,
+        val isVideoPaused: Boolean,
+        val selectedVideoSource: VideoSource,
+        val micEnabled: Boolean,
+        val systemAudioEnabled: Boolean,
+        val streamStartedElapsedMs: Long,
+    )
+
     private lateinit var multiStream: MultiStream
+    private var recordController = FdAwareRecordController()
     private val binder = LocalBinder()
     private var destinationCount = 1
     private var notificationManager: NotificationManager? = null
@@ -101,17 +126,74 @@ class ScreenCaptureService : Service() {
     @Volatile
     var connectionCallback: ConnectChecker? = null
 
+    /** External callback to forward independent local recording events to the UI layer. */
+    @Volatile
+    var recordingCallback: LocalRecordingListener? = null
+
+    private val recordingHandleLock = Any()
+    private val recordStopLock = Any()
+    private var activeRecordingHandle: LocalRecordingHandle? = null
+    private var activeFinalizationCount = 0
+
+    @Volatile
+    private var recordingStartedElapsedMs = 0L
+
+    @Volatile
+    private var recordingHasAudioTrack = false
+
+    @Volatile
+    private var recordingState = RecordingState.IDLE
+
+    @Volatile
+    private var recordingStatusMessage: String? = null
+
+    @Volatile
+    private var streamStartedElapsedMs = 0L
+
+    private val pendingPublications by lazy {
+        PendingPublicationQueue(SharedPrefsPendingPublicationStore(applicationContext))
+    }
+    private val publicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val storageCheckRunnable: Runnable = object : Runnable {
+        override fun run() {
+            val handle = synchronized(recordingHandleLock) { activeRecordingHandle } ?: return
+            publicationScope.launch {
+                val check = LocalRecordingStorage.checkActiveStorage(applicationContext, handle)
+                if (!RecordingPolicy.hasSufficientSpaceWhileRecording(check)) {
+                    projectionCallbackHandler.post {
+                        stopLocalRecordingIfCurrent(
+                            handle = handle,
+                            reason = null,
+                            isError = true,
+                            lowStorage = true,
+                        )
+                    }
+                } else {
+                    projectionCallbackHandler.post {
+                        if (isHandleCurrent(handle)) {
+                            projectionCallbackHandler.postDelayed(
+                                this@ScreenCaptureService.storageCheckRunnable,
+                                STORAGE_CHECK_INTERVAL_MS,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private val statusRouter = DestinationStatusRouter()
 
     /**
      * Per-output RTMP state for the current pipeline; stale pipelines' callbacks are
-     * ignored. When every output of a pipeline has ended, the session that owns that
-     * pipeline is released on the main thread (never inside the RTMP callback).
+     * ignored. When every output of a pipeline has ended, only the RTMP attempt ends
+     * if a local recording is still active; otherwise the full session is released.
      */
     private val outputs = OutputSessionTracker(
         session = { connectionCallback },
         onAllOutputsEnded = { pipeline ->
-            projectionCallbackHandler.post { finishSessionIfCurrent(pipeline) }
+            projectionCallbackHandler.post { finishStreamAttemptIfCurrent(pipeline) }
         },
         onOutputStatus = statusRouter::report,
         log = { message, isError -> if (isError) Log.e(TAG, message) else Log.i(TAG, message) },
@@ -170,6 +252,11 @@ class ScreenCaptureService : Service() {
             usesMediaProjection = intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true,
             usesCamera = intent?.getBooleanExtra(EXTRA_USES_CAMERA, false) == true,
             usesMicrophone = intent?.getBooleanExtra(EXTRA_USES_MICROPHONE, false) == true,
+            text = if (isSessionActive() || hasActiveRecordingWork()) {
+                activeNotificationText()
+            } else {
+                "Preparing stream…"
+            },
         )
         // A MediaProjection grant cannot be recreated after process death.
         return START_NOT_STICKY
@@ -178,7 +265,7 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onUnbind(intent: Intent?): Boolean {
-        if (!isStreaming()) clearPreview()
+        if (!isSessionActive()) clearPreview()
         return super.onUnbind(intent)
     }
 
@@ -186,8 +273,65 @@ class ScreenCaptureService : Service() {
         super.onDestroy()
         Log.i(TAG, "Service destroyed — releasing resources")
         instance = null
+        projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
+        val detached = synchronized(recordingHandleLock) {
+            activeRecordingHandle.also { activeRecordingHandle = null }
+        }
+        val hasPendingFinalization = synchronized(recordingHandleLock) { activeFinalizationCount > 0 }
+        val streamForDestroy = if (::multiStream.isInitialized) multiStream else null
+        val controllerForDestroy = recordController
+
+        if (detached != null) {
+            controllerForDestroy.markStopPending()
+        } else {
+            controllerForDestroy.setPendingFileDescriptor(null)
+            controllerForDestroy.setOnFirstSampleWritten(null)
+        }
+
         if (::physicalOrientationTracker.isInitialized) physicalOrientationTracker.stop()
-        releasePipeline()
+
+        if (detached != null || hasPendingFinalization) {
+            // Avoid blocking the main thread in AsyncBaseRecordController.stopRecord();
+            // stop RTMP/preview now and let the background worker finish stopping/releasing.
+            stopStream()
+            if (streamForDestroy != null && streamForDestroy.isOnPreview) {
+                runCatching { streamForDestroy.stopPreview() }
+            }
+            previewSurface = null
+            preparedPreview = null
+            sessionPrepared = false
+            streamStartedElapsedMs = 0L
+            videoPaused = false
+            connectionCallback = null
+            recordingCallback = null
+            statusRouter.clear()
+            outputs.retire()
+
+            publicationScope.launch {
+                synchronized(recordStopLock) {
+                    try {
+                        if (detached != null && streamForDestroy != null && streamForDestroy.isRecording) {
+                            runCatching { streamForDestroy.stopRecord() }
+                        }
+                    } finally {
+                        controllerForDestroy.clearStopPending()
+                    }
+                }
+                if (detached != null) {
+                    val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, detached)
+                    pendingPublications.recordIfFailed(result)
+                }
+                if (streamForDestroy != null) {
+                    runCatching { streamForDestroy.release() }
+                }
+                projectionCallbackHandler.post {
+                    closeScreenSource()
+                    clearMediaProjection()
+                }
+            }
+        } else {
+            releasePipeline()
+        }
     }
 
     private fun releasePipeline() {
@@ -201,20 +345,66 @@ class ScreenCaptureService : Service() {
         previewSurface = null
         preparedPreview = null
         sessionPrepared = false
+        streamStartedElapsedMs = 0L
+        videoPaused = false
         connectionCallback = null
+        recordingCallback = null
         statusRouter.clear()
         outputs.retire()
     }
 
     // --- Public API for ViewModel/Activity ---
 
+    /** Returns a point-in-time snapshot of service-owned stream and recording state. */
+    @Synchronized
+    fun snapshot(): SessionSnapshot = SessionSnapshot(
+        isStreaming = ::multiStream.isInitialized && multiStream.isStreaming,
+        isRecording = isRecording(),
+        recordingState = recordingState,
+        recordingStartedElapsedMs = recordingStartedElapsedMs,
+        recordingStatusMessage = recordingStatusMessage,
+        recordingHasAudioTrack = recordingHasAudioTrack,
+        isVideoPaused = videoPaused,
+        selectedVideoSource = selectedVideoSource,
+        micEnabled = micEnabled,
+        systemAudioEnabled = systemAudioEnabled,
+        streamStartedElapsedMs = streamStartedElapsedMs,
+    )
+
+    /** Whether the current pipeline already ended its RTMP attempt while kept alive. */
+    fun hasEndedStreamAttempt(): Boolean = outputs.hasEndedCurrentAttempt()
+
+    /** Whether an active local recording was started with an audio track. */
+    fun hasRecordingAudioTrack(): Boolean = recordingHasAudioTrack
+
+    /** Retries any pending publication jobs and sweeps orphaned staging files off-thread. */
+    fun retryPendingPublicationsAsync() {
+        publicationScope.launch {
+            val activeStagingPath = synchronized(recordingHandleLock) {
+                activeRecordingHandle?.stagingFile?.absolutePath
+            }
+            val batch = pendingPublications.acquireRetryBatch()
+            for (handle in batch) {
+                val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
+                val remove = result !is FinalizeResult.PublicationFailed
+                pendingPublications.finishRetry(handle, remove = remove)
+            }
+            val protectedPaths = pendingPublications.protectedStagingPaths().let { paths ->
+                if (activeStagingPath != null) paths + activeStagingPath else paths
+            }
+            LocalRecordingStorage.sweepOrphanedStagingFiles(applicationContext, protectedPaths)
+        }
+    }
+
     /** Rebuilds the publisher for the exact number of enabled RTMP destinations. */
     @Synchronized
-    fun configureDestinations(count: Int) {
+    fun configureDestinations(count: Int): Boolean {
         require(count > 0) { "At least one destination is required" }
         // A pipeline whose outputs have all ended belongs to the session that just
         // failed; its release is tied to that pipeline, so a new session gets a new one.
-        if (outputs.canReuseCurrent(count)) return
+        if (outputs.canReuseCurrent(count)) return true
+        // Never tear down a pipeline while an active local recording owns it.
+        if (hasActiveRecordingWork()) return false
 
         clearPreview()
         stopStream()
@@ -223,6 +413,7 @@ class ScreenCaptureService : Service() {
         initializeStream(count)
         preparedPreview = null
         sessionPrepared = false
+        return true
     }
 
     /**
@@ -238,10 +429,13 @@ class ScreenCaptureService : Service() {
         outputCount: Int,
     ): Boolean {
         if (!surface.isValid) return false
+        if (!isStreaming() && synchronized(recordingHandleLock) { activeFinalizationCount > 0 }) {
+            return false
+        }
         val safeWidth = surfaceWidth.coerceAtLeast(1)
         val safeHeight = surfaceHeight.coerceAtLeast(1)
 
-        if (multiStream.isStreaming) {
+        if (isSessionActive()) {
             if (selectedVideoSource != settings.source || videoPaused) return false
             attachPreview(surface, safeWidth, safeHeight)
             return true
@@ -360,6 +554,11 @@ class ScreenCaptureService : Service() {
         videoSettings: VideoSettings,
         audioSettings: AudioSettings,
     ): Boolean {
+        // When a local recording is already running, reuse its active sources and encoder.
+        if (isRecording()) {
+            sessionPrepared = true
+            return true
+        }
         sessionPrepared = false
         val canReusePreview = multiStream.isOnPreview &&
             preparedPreview == videoSettings.previewConfiguration()
@@ -444,13 +643,22 @@ class ScreenCaptureService : Service() {
 
         if (!sessionRequiresProjection) return
 
+        val wasStreaming = isStreaming()
         val callback = connectionCallback
 
-        finishSession()
+        if (hasActiveRecordingWork()) {
+            stopStreamOnly()
+            stopLocalRecording(
+                reason = "Screen capture permission ended",
+                isError = true,
+            )
+        } else {
+            finishSession()
+        }
 
-        callback?.onConnectionFailed(
-            "Screen capture permission ended",
-        )
+        if (wasStreaming) {
+            callback?.onConnectionFailed("Screen capture permission ended")
+        }
     }
 
     private fun installMediaProjection(projection: MediaProjection?) {
@@ -551,10 +759,10 @@ class ScreenCaptureService : Service() {
         multiStream.changeAudioSource(audioSource)
     }
 
-    /** Replaces live video with a local image while audio and RTMP stay connected. */
+    /** Replaces live video with a local image while audio, RTMP, and recording stay active. */
     @Synchronized
     fun pauseVideo(): Boolean {
-        if (!multiStream.isStreaming || videoPaused) return false
+        if (!isSessionActive() || videoPaused) return false
         var filterApplied = false
         return runCatching {
             val (canvasWidth, canvasHeight) = encodedVideoDimensions()
@@ -572,7 +780,7 @@ class ScreenCaptureService : Service() {
             filterApplied = true
             multiStream.requestKeyframe()
             videoPaused = true
-            updateNotification("Video hidden — stream remains live")
+            updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to display pause image", error)
@@ -581,16 +789,16 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    /** Restores the selected screen or camera source without reconnecting RTMP. */
+    /** Restores the selected screen or camera source without reconnecting RTMP or stopping recording. */
     @Synchronized
     fun resumeVideo(): Boolean {
-        if (!multiStream.isStreaming || !videoPaused) return false
+        if (!isSessionActive() || !videoPaused) return false
         return runCatching {
             multiStream.getGlInterface().clearFilters()
             applyCameraOrientation()
             multiStream.requestKeyframe()
             videoPaused = false
-            updateNotification("Streaming in progress…")
+            updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to restore video source", error)
@@ -615,17 +823,307 @@ class ScreenCaptureService : Service() {
                 multiStream.startStream(MultiType.RTMP, index, endpoint)
                 startedIndices.add(index)
             }
+            streamStartedElapsedMs = SystemClock.elapsedRealtime()
+            updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to start streams, rolling back", error)
             startedIndices.forEach { index ->
                 runCatching { multiStream.stopStream(MultiType.RTMP, index) }
             }
+            streamStartedElapsedMs = 0L
             false
         }
     }
 
-    /** Stops the active RTMP stream. */
+    /**
+     * Starts local MP4 recording using a handle opened off the main thread.
+     * Reuses the running encoder/sources when RTMP is already live; otherwise prepares them.
+     * Returns null on success or a user-facing error message on failure.
+     */
+    @Synchronized
+    internal fun startLocalRecording(
+        handle: LocalRecordingHandle,
+        resultCode: Int?,
+        data: Intent?,
+        videoSettings: VideoSettings,
+        audioSettings: AudioSettings,
+        enabledDestinationCount: Int,
+    ): String? {
+        if (hasActiveRecordingWork()) {
+            finalizeDetachedHandleInBackground(handle)
+            return "A recording is already active"
+        }
+
+        val alreadyStreaming = isStreaming()
+        if (!alreadyStreaming) {
+            val targetCount = enabledDestinationCount.coerceAtLeast(1)
+            if (!configureDestinations(targetCount)) {
+                finalizeDetachedHandleInBackground(handle)
+                return "Could not prepare recording pipeline"
+            }
+            if (!prepareStream(resultCode, data, videoSettings, audioSettings)) {
+                finalizeDetachedHandleInBackground(handle)
+                finishSession()
+                return "Failed to prepare capture source"
+            }
+        }
+
+        val hasAudio = if (alreadyStreaming) {
+            micEnabled || (systemAudioEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        } else {
+            audioSettings.enableMicrophone ||
+                (audioSettings.enableSystemAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        }
+
+        synchronized(recordingHandleLock) {
+            activeRecordingHandle = handle
+        }
+        recordingHasAudioTrack = hasAudio
+        recordingStartedElapsedMs = 0L
+        recordingState = RecordingState.STARTING
+        recordingStatusMessage = "Starting recording…"
+
+        val tracks = if (hasAudio) {
+            RecordController.RecordTracks.ALL
+        } else {
+            RecordController.RecordTracks.VIDEO
+        }
+        val listener = object : RecordController.Listener {
+            override fun onStatusChange(status: RecordController.Status) {
+                projectionCallbackHandler.post {
+                    if (!isHandleCurrent(handle)) return@post
+                    when (status) {
+                        RecordController.Status.RECORDING -> {
+                            if (recordingState != RecordingState.RECORDING) {
+                                val startedAt = SystemClock.elapsedRealtime()
+                                recordingStartedElapsedMs = startedAt
+                                recordingState = RecordingState.RECORDING
+                                recordingStatusMessage = null
+                                updateNotification(activeNotificationText())
+                                recordingCallback?.onRecordingStarted(startedAt)
+                            }
+                        }
+                        RecordController.Status.STOPPED -> {
+                            stopLocalRecordingIfCurrent(
+                                handle = handle,
+                                reason = "Recording stopped",
+                                isError = false,
+                            )
+                        }
+                        RecordController.Status.STARTED,
+                        RecordController.Status.PAUSED,
+                        RecordController.Status.RESUMED,
+                        -> Unit
+                    }
+                }
+            }
+
+            override fun onError(e: Exception?) {
+                Log.e(TAG, "Local recording error", e)
+                projectionCallbackHandler.post {
+                    stopLocalRecordingIfCurrent(
+                        handle = handle,
+                        reason = "Recording stopped due to an error",
+                        isError = true,
+                    )
+                }
+            }
+        }
+
+        return try {
+            recordController.setPendingFileDescriptor(handle.fileDescriptor)
+            recordController.setOnFirstSampleWritten { markHandleMuxedIfCurrent(handle) }
+            multiStream.startRecord(handle.filePath, tracks, listener)
+            multiStream.requestKeyframe()
+            projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
+            projectionCallbackHandler.postDelayed(storageCheckRunnable, STORAGE_CHECK_INTERVAL_MS)
+            updateNotification(activeNotificationText())
+            retryPendingPublicationsAsync()
+            null
+        } catch (error: Throwable) {
+            Log.e(TAG, "Failed to start local recording", error)
+            recordController.setPendingFileDescriptor(null)
+            recordController.setOnFirstSampleWritten(null)
+            synchronized(recordingHandleLock) {
+                if (activeRecordingHandle === handle) activeRecordingHandle = null
+            }
+            recordingHasAudioTrack = false
+            recordingStartedElapsedMs = 0L
+            recordingState = RecordingState.ERROR
+            recordingStatusMessage = "Could not start recording"
+            finalizeDetachedHandleInBackground(handle)
+            if (!isStreaming()) {
+                finishSession()
+            } else {
+                updateNotification(activeNotificationText())
+            }
+            "Could not start recording"
+        }
+    }
+
+    /** Stops the active local recording, keeping RTMP alive if it is streaming. */
+    @Synchronized
+    fun stopLocalRecording(
+        reason: String? = null,
+        isError: Boolean = false,
+        lowStorage: Boolean = false,
+    ) {
+        val handle = synchronized(recordingHandleLock) {
+            val current = activeRecordingHandle ?: return
+            activeRecordingHandle = null
+            activeFinalizationCount++
+            current
+        }
+        performStopLocalRecording(handle, reason, isError, lowStorage)
+    }
+
+    @Synchronized
+    private fun stopLocalRecordingIfCurrent(
+        handle: LocalRecordingHandle,
+        reason: String?,
+        isError: Boolean,
+        lowStorage: Boolean = false,
+    ) {
+        val detached = synchronized(recordingHandleLock) {
+            if (activeRecordingHandle !== handle) return
+            activeRecordingHandle = null
+            activeFinalizationCount++
+            handle
+        }
+        performStopLocalRecording(detached, reason, isError, lowStorage)
+    }
+
+    private fun performStopLocalRecording(
+        handle: LocalRecordingHandle,
+        reason: String?,
+        isError: Boolean,
+        lowStorage: Boolean,
+    ) {
+        projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
+        val streamForStop = if (::multiStream.isInitialized) multiStream else null
+        val controllerForStop = recordController
+        // AsyncBaseRecordController.stopRecord() calls runBlocking { muxerJob.join() } and
+        // MediaMuxer.stop()/release(), while BitrateManager dispatches to Dispatchers.Main.
+        // Always stop the muxer off the main thread to avoid UI stalls and Main deadlocks.
+        controllerForStop.markStopPending()
+
+        recordingHasAudioTrack = false
+        recordingStartedElapsedMs = 0L
+        recordingState = RecordingState.SAVING
+        recordingStatusMessage = "Saving recording…"
+        if (!isStreaming()) {
+            videoPaused = false
+        }
+        updateNotification(activeNotificationText())
+        recordingCallback?.onRecordingSaving()
+
+        publicationScope.launch {
+            try {
+                synchronized(recordStopLock) {
+                    try {
+                        if (streamForStop != null && streamForStop.isRecording) {
+                            runCatching { streamForStop.stopRecord() }
+                        }
+                    } finally {
+                        controllerForStop.clearStopPending()
+                    }
+                }
+                val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
+                pendingPublications.recordIfFailed(result)
+                projectionCallbackHandler.post {
+                    onRecordingFinalized(result, reason, isError, lowStorage)
+                }
+            } catch (error: Throwable) {
+                controllerForStop.clearStopPending()
+                Log.e(TAG, "Unexpected error stopping local recording", error)
+                val fallback = FinalizeResult.PublicationFailed(
+                    handle.copy(descriptor = null),
+                    error.message ?: "Could not save recording",
+                )
+                pendingPublications.recordIfFailed(fallback)
+                projectionCallbackHandler.post {
+                    onRecordingFinalized(fallback, reason, isError = true, lowStorage = lowStorage)
+                }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun onRecordingFinalized(
+        result: FinalizeResult,
+        reason: String?,
+        isError: Boolean,
+        lowStorage: Boolean,
+    ) {
+        val saved: Boolean
+        val reportError: Boolean
+        val message: String?
+        when (result) {
+            is FinalizeResult.Saved -> {
+                saved = true
+                reportError = isError || lowStorage
+                message = when {
+                    lowStorage -> "Low storage — partial recording saved"
+                    isError -> reason ?: "Recording saved"
+                    else -> reason ?: "Saved ${result.displayName}"
+                }
+            }
+            FinalizeResult.Discarded -> {
+                saved = false
+                reportError = isError || lowStorage
+                message = when {
+                    lowStorage -> "Low storage — recording discarded"
+                    isError -> reason ?: "Recording stopped — nothing was saved"
+                    else -> "Recording was too short to save"
+                }
+            }
+            is FinalizeResult.PublicationFailed -> {
+                saved = false
+                reportError = true
+                message = result.message
+            }
+        }
+
+        recordingState = if (reportError) RecordingState.ERROR else RecordingState.STOPPED
+        recordingStatusMessage = message
+        synchronized(recordingHandleLock) {
+            activeFinalizationCount = (activeFinalizationCount - 1).coerceAtLeast(0)
+        }
+
+        val callback = recordingCallback
+        if (reportError) {
+            callback?.onRecordingError(message, partialSaved = saved)
+        } else {
+            callback?.onRecordingStopped(saved = saved, message = message)
+        }
+
+        if (RecordingPolicy.shouldFinishSession(isStreaming = isStreaming(), isRecording = hasActiveRecordingWork())) {
+            finishSession()
+        } else {
+            updateNotification(activeNotificationText())
+        }
+    }
+
+    private fun finalizeDetachedHandleInBackground(handle: LocalRecordingHandle) {
+        publicationScope.launch {
+            val result = LocalRecordingStorage.finalizeRecordingHandle(applicationContext, handle)
+            pendingPublications.recordIfFailed(result)
+        }
+    }
+
+    private fun isHandleCurrent(handle: LocalRecordingHandle): Boolean =
+        synchronized(recordingHandleLock) { activeRecordingHandle === handle }
+
+    private fun markHandleMuxedIfCurrent(handle: LocalRecordingHandle) {
+        synchronized(recordingHandleLock) {
+            if (activeRecordingHandle === handle) {
+                handle.hasMuxedFrames = true
+            }
+        }
+    }
+
+    /** Stops the active RTMP stream outputs while keeping any active recording alive. */
     @Synchronized
     fun stopStream() {
         if (::multiStream.isInitialized && multiStream.isStreaming) {
@@ -637,10 +1135,30 @@ class ScreenCaptureService : Service() {
                 stopSession = { multiStream.stopStream() },
             )
         }
-        videoPaused = false
+        streamStartedElapsedMs = 0L
+        if (!isRecording()) {
+            videoPaused = false
+        }
     }
 
-    /** Reconfigures the audio source during an active stream without reconnecting RTMP. */
+    /**
+     * Ends only the RTMP stream attempt. If a local recording is active, keeps
+     * the capture/encoding pipeline and foreground notification alive.
+     */
+    @Synchronized
+    fun stopStreamOnly() {
+        stopStream()
+        outputs.endCurrentAttempt()
+        statusRouter.clear()
+        connectionCallback = null
+        if (RecordingPolicy.shouldFinishSession(isStreaming = false, isRecording = hasActiveRecordingWork())) {
+            finishSession()
+        } else {
+            updateNotification(activeNotificationText())
+        }
+    }
+
+    /** Reconfigures the audio source during an active stream or audio-enabled recording. */
     @Synchronized
     fun updateLiveAudio(
         enableMicrophone: Boolean,
@@ -648,7 +1166,12 @@ class ScreenCaptureService : Service() {
         resultCode: Int? = null,
         data: Intent? = null,
     ): Boolean {
-        if (!::multiStream.isInitialized || !multiStream.isStreaming) {
+        if (!::multiStream.isInitialized || !isSessionActive()) {
+            return false
+        }
+        val requestsAudio = enableMicrophone ||
+            (enableSystemAudio && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+        if (isRecording() && !recordingHasAudioTrack && requestsAudio) {
             return false
         }
 
@@ -678,6 +1201,7 @@ class ScreenCaptureService : Service() {
                 usesMediaProjection = mediaProjection != null,
                 usesCamera = selectedVideoSource.usesCamera,
                 usesMicrophone = enableMicrophone,
+                text = activeNotificationText(),
             )
 
             micEnabled = enableMicrophone
@@ -685,13 +1209,7 @@ class ScreenCaptureService : Service() {
 
             configureAudioSource(mediaProjection)
 
-            updateNotification(
-                if (videoPaused) {
-                    "Video hidden — stream remains live"
-                } else {
-                    "Streaming in progress…"
-                },
-            )
+            updateNotification(activeNotificationText())
 
             true
         }.getOrElse { error ->
@@ -714,6 +1232,7 @@ class ScreenCaptureService : Service() {
                 usesMediaProjection = mediaProjection != null,
                 usesCamera = selectedVideoSource.usesCamera,
                 usesMicrophone = previousMicrophone,
+                text = activeNotificationText(),
             )
 
             false
@@ -735,7 +1254,7 @@ class ScreenCaptureService : Service() {
         resultCode: Int? = null,
         data: Intent? = null,
     ): Boolean {
-        if (!multiStream.isStreaming) return false
+        if (!isSessionActive()) return false
         if (source == selectedVideoSource) return true
 
         val previousSource = selectedVideoSource
@@ -750,6 +1269,7 @@ class ScreenCaptureService : Service() {
                     usesMediaProjection = true,
                     usesCamera = previousSource.usesCamera,
                     usesMicrophone = micEnabled,
+                    text = activeNotificationText(),
                 )
                 createdProjection = mediaProjectionManager.getMediaProjection(resultCode, data)
                     ?: error("Failed to obtain screen capture")
@@ -760,6 +1280,7 @@ class ScreenCaptureService : Service() {
                     usesMediaProjection = mediaProjection != null,
                     usesCamera = true,
                     usesMicrophone = micEnabled,
+                    text = activeNotificationText(),
                 )
             }
 
@@ -774,10 +1295,9 @@ class ScreenCaptureService : Service() {
                 usesMediaProjection = mediaProjection != null,
                 usesCamera = source.usesCamera,
                 usesMicrophone = micEnabled,
+                text = activeNotificationText(),
             )
-            updateNotification(
-                if (videoPaused) "Video hidden — source selected" else "Streaming in progress…",
-            )
+            updateNotification(activeNotificationText())
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to switch video source", error)
@@ -799,6 +1319,7 @@ class ScreenCaptureService : Service() {
                 usesMediaProjection = previousProjection != null,
                 usesCamera = previousSource.usesCamera,
                 usesMicrophone = micEnabled,
+                text = activeNotificationText(),
             )
             false
         }
@@ -816,7 +1337,10 @@ class ScreenCaptureService : Service() {
         previewSurface = null
         preparedPreview = null
         sessionPrepared = false
+        streamStartedElapsedMs = 0L
+        videoPaused = false
         connectionCallback = null
+        recordingCallback = null
         statusRouter.clear()
         destinationCount = 1
         initializeStream(destinationCount)
@@ -824,28 +1348,48 @@ class ScreenCaptureService : Service() {
     }
 
     /**
-     * Releases capture, audio, projection, and foreground state after every output of
-     * [pipeline] ended on its own. Tied to that pipeline rather than to the encoder's
-     * streaming flag: if Stop, MediaProjection revocation, or a new session already
-     * replaced the pipeline, the session that owned it is gone and nothing is done.
+     * Handles completion of every output on [pipeline]. Keeps the pipeline running
+     * when a local recording is active; otherwise releases the entire session.
      */
     @Synchronized
-    private fun finishSessionIfCurrent(pipeline: OutputSessionTracker.Pipeline) {
-        if (outputs.isCurrent(pipeline)) finishSession()
+    private fun finishStreamAttemptIfCurrent(pipeline: OutputSessionTracker.Pipeline) {
+        if (!outputs.isCurrent(pipeline)) return
+        if (hasActiveRecordingWork()) {
+            stopStreamOnly()
+        } else {
+            finishSession()
+        }
     }
 
     /** Whether the stream is currently publishing. */
     @Synchronized
-    fun isStreaming(): Boolean = multiStream.isStreaming
+    fun isStreaming(): Boolean = ::multiStream.isInitialized && multiStream.isStreaming
+
+    /** Whether local recording is currently active. */
+    fun isRecording(): Boolean =
+        synchronized(recordingHandleLock) { activeRecordingHandle != null } ||
+            (::multiStream.isInitialized && multiStream.isRecording)
+
+    /** Whether local recording is active or finalizing a detached file. */
+    fun hasActiveRecordingWork(): Boolean =
+        isRecording() || synchronized(recordingHandleLock) { activeFinalizationCount > 0 }
+
+    /** Whether either RTMP streaming or local recording is currently running. */
+    fun isSessionActive(): Boolean = isStreaming() || isRecording()
 
     /** Releases preparation resources when startup fails before RTMP begins. */
     @Synchronized
     fun abortPreparation() {
-        finishSession()
+        if (hasActiveRecordingWork()) {
+            stopStreamOnly()
+        } else {
+            finishSession()
+        }
     }
 
     private fun initializeStream(count: Int) {
         preparedPreview = null
+        recordController = FdAwareRecordController()
         multiStream = MultiStream(
             baseContext,
             outputs.startGeneration(count),
@@ -855,6 +1399,7 @@ class ScreenCaptureService : Service() {
             NoVideoSource(),
             NoAudioSource(),
         ).apply {
+            setRecordController(recordController)
             getGlInterface().setForceRender(true, 15)
         }
     }
@@ -936,13 +1481,32 @@ class ScreenCaptureService : Service() {
             .setOngoing(true)
             .build()
 
+    private fun activeNotificationText(): String {
+        val streaming = ::multiStream.isInitialized && multiStream.isStreaming
+        val recording = synchronized(recordingHandleLock) { activeRecordingHandle != null }
+        val saving = !recording && synchronized(recordingHandleLock) { activeFinalizationCount > 0 }
+        return when {
+            streaming && recording && videoPaused -> "Video hidden — streaming & recording"
+            streaming && recording -> "Streaming & recording…"
+            streaming && saving && videoPaused -> "Video hidden — stream remains live"
+            streaming && saving -> "Streaming — saving recording…"
+            streaming && videoPaused -> "Video hidden — stream remains live"
+            streaming -> "Streaming in progress…"
+            recording && videoPaused -> "Video hidden — recording remains active"
+            recording -> "Recording in progress…"
+            saving -> "Saving recording…"
+            else -> "Preparing stream…"
+        }
+    }
+
     @SuppressLint("InlinedApi") // ServiceCompat ignores service-type bits before Android 10.
     private fun startForegroundNotification(
         usesMediaProjection: Boolean,
         usesCamera: Boolean,
         usesMicrophone: Boolean,
+        text: String = "Preparing stream…",
     ) {
-        val notification = buildNotification("Preparing stream…")
+        val notification = buildNotification(text)
 
         val foregroundServiceType =
             (if (usesMediaProjection) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or

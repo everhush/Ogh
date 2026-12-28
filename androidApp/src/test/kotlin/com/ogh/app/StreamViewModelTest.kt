@@ -10,6 +10,7 @@ import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
 import com.ogh.shared.domain.DestinationConnectionStatus
 import com.ogh.shared.domain.DestinationType
+import com.ogh.shared.domain.RecordingState
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
@@ -17,6 +18,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -434,6 +436,220 @@ class StreamViewModelTest {
         vm.updateDestinationStatus("dest-1", DestinationConnectionStatus.LIVE)
 
         assertTrue(vm.destinationStatuses.value.isEmpty())
+    }
+
+    // --- Local Recording & Independent State ---
+
+    @Test
+    fun zeroDestinations_allowsRecordingWhileBlockingGoLive() {
+        val vm = StreamViewModel()
+        assertNotNull(vm.validateForStreaming())
+        assertNull(vm.validateForRecording())
+        assertTrue(vm.beginRecordingPreparing())
+        assertEquals(RecordingState.PREPARING, vm.recordingState.value)
+        assertEquals(StreamState.IDLE, vm.streamState.value)
+    }
+
+    @Test
+    fun activeRecording_locksConfigurationWithRecordingMessage() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.addDestination("Primary", "rtmps://example.com/live", "key")
+        val destination = vm.destinationRepository.destinations.value.single()
+        val originalVideo = vm.videoSettings.value
+
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+
+        assertTrue(vm.isConfigurationLocked)
+        assertEquals(
+            "Stop recording to change setup.",
+            vm.addDestination("Other", "rtmps://other.example/live", "key"),
+        )
+        vm.updateVideoSettings(originalVideo.copy(fps = 60))
+        vm.toggleDestination(destination.id)
+
+        assertEquals(originalVideo, vm.videoSettings.value)
+        assertEquals(listOf(destination), vm.destinationRepository.destinations.value)
+    }
+
+    @Test
+    fun recordFirst_allowsBeginPreparingForGoLive() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.addDestination("Primary", "rtmps://example.com/live", "key")
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+
+        assertTrue(vm.beginPreparing())
+        assertEquals(StreamState.PREPARING, vm.streamState.value)
+        assertEquals(RecordingState.RECORDING, vm.recordingState.value)
+    }
+
+    @Test
+    fun stopStreaming_whileRecordingActive_keepsRecordingStateAndTimerAlive() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+        vm.onConnectionSuccess()
+
+        vm.stopStreaming()
+
+        assertEquals(StreamState.STOPPED, vm.streamState.value)
+        assertEquals(RecordingState.RECORDING, vm.recordingState.value)
+    }
+
+    @Test
+    fun stopRecording_whileStreamingActive_keepsStreamStateAlive() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.onConnectionSuccess()
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+
+        vm.onRecordingStopped(saved = true, message = "Saved Ogh_test.mp4")
+
+        assertEquals(StreamState.STREAMING, vm.streamState.value)
+        assertEquals(RecordingState.STOPPED, vm.recordingState.value)
+        assertEquals("Saved Ogh_test.mp4", vm.recordingStatusMessage.value)
+    }
+
+    @Test
+    fun videoOnlyRecording_rejectsEnablingAudioMidRecording() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+
+        assertFalse(
+            vm.canUpdateLiveAudio(
+                AudioSettings(enableMicrophone = true, enableSystemAudio = false),
+                sdkInt = 34,
+            ),
+        )
+        assertFalse(
+            vm.canUpdateLiveAudio(
+                AudioSettings(enableMicrophone = false, enableSystemAudio = true),
+                sdkInt = 34,
+            ),
+        )
+        assertTrue(
+            vm.canUpdateLiveAudio(
+                AudioSettings(enableMicrophone = false, enableSystemAudio = false),
+                sdkInt = 34,
+            ),
+        )
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun recordingTimer_usesInjectedMonotonicClock() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(dispatcher)
+        try {
+            var nowMs = 10_000L
+            val vm = StreamViewModel(monotonicTimeMs = { nowMs })
+
+            vm.onRecordingStarted(startedElapsedMs = 10_000L)
+            assertEquals(0L, vm.recordingElapsedSeconds.value)
+
+            nowMs = 13_500L
+            advanceTimeBy(1_050L)
+            runCurrent()
+            assertEquals(3L, vm.recordingElapsedSeconds.value)
+
+            vm.onRecordingStopped(saved = true, message = "Saved")
+            assertEquals(0L, vm.recordingElapsedSeconds.value)
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun syncFromService_restoresConcurrentSessionAndVideoPausedState() {
+        val nowMs = 25_000L
+        val vm = StreamViewModel(monotonicTimeMs = { nowMs })
+        val snapshot = ScreenCaptureService.SessionSnapshot(
+            isStreaming = true,
+            isRecording = true,
+            recordingState = RecordingState.RECORDING,
+            recordingStartedElapsedMs = 20_000L,
+            recordingStatusMessage = null,
+            recordingHasAudioTrack = true,
+            isVideoPaused = true,
+            selectedVideoSource = VideoSource.BACK_CAMERA,
+            micEnabled = true,
+            systemAudioEnabled = false,
+            streamStartedElapsedMs = 18_000L,
+        )
+
+        vm.syncFromService(snapshot)
+
+        assertEquals(StreamState.PAUSED, vm.streamState.value)
+        assertEquals(RecordingState.RECORDING, vm.recordingState.value)
+        assertTrue(vm.isVideoPaused.value)
+        assertEquals(5L, vm.recordingElapsedSeconds.value)
+        assertTrue(
+            vm.canUpdateLiveAudio(
+                AudioSettings(enableMicrophone = true, enableSystemAudio = false),
+                sdkInt = 34,
+            ),
+        )
+    }
+
+    @Test
+    fun disconnectDuringActiveRecording_preservesVideoPausedFlag() {
+        val vm = StreamViewModel(monotonicTimeMs = { 2_000L })
+        vm.syncFromService(
+            ScreenCaptureService.SessionSnapshot(
+                isStreaming = true,
+                isRecording = true,
+                recordingState = RecordingState.RECORDING,
+                recordingStartedElapsedMs = 1_000L,
+                recordingStatusMessage = null,
+                recordingHasAudioTrack = false,
+                isVideoPaused = true,
+                selectedVideoSource = VideoSource.SCREEN,
+                micEnabled = false,
+                systemAudioEnabled = false,
+                streamStartedElapsedMs = 500L,
+            ),
+        )
+
+        vm.onDisconnect()
+
+        assertEquals(StreamState.STOPPED, vm.streamState.value)
+        assertEquals(RecordingState.RECORDING, vm.recordingState.value)
+        assertTrue(vm.isVideoPaused.value)
+    }
+
+    @Test
+    fun continuesRecordingStart_acceptsOnlyPreparingState() {
+        assertTrue(continuesRecordingStart(RecordingState.PREPARING))
+        RecordingState.entries
+            .filterNot { it == RecordingState.PREPARING }
+            .forEach { state -> assertFalse(continuesRecordingStart(state), state.name) }
+    }
+
+    @Test
+    fun stopLocalRecording_whileStreamingActive_entersSavingAndKeepsStreamLive() {
+        val vm = StreamViewModel(monotonicTimeMs = { 1_000L })
+        vm.addDestination("Primary", "rtmps://example.com/live", "key")
+        vm.onConnectionSuccess()
+        vm.onRecordingStarted(startedElapsedMs = 1_000L)
+
+        vm.stopLocalRecording()
+
+        assertEquals(StreamState.STREAMING, vm.streamState.value)
+        assertEquals(RecordingState.SAVING, vm.recordingState.value)
+        assertEquals("Saving recording…", vm.recordingStatusMessage.value)
+        assertFalse(vm.beginPreparing())
+        assertEquals("Wait for recording to finish saving", vm.validateForStreaming())
+
+        vm.onRecordingStopped(saved = true, message = "Saved Ogh_test.mp4")
+
+        assertEquals(StreamState.STREAMING, vm.streamState.value)
+        assertEquals(RecordingState.STOPPED, vm.recordingState.value)
+        assertEquals("Saved Ogh_test.mp4", vm.recordingStatusMessage.value)
+    }
+
+    @Test
+    fun needsLegacyStoragePermission_onlyDefaultFolderBelowApi29() {
+        assertTrue(needsLegacyStoragePermission(folderUri = null, sdkInt = 28))
+        assertTrue(needsLegacyStoragePermission(folderUri = "", sdkInt = 24))
+        assertFalse(needsLegacyStoragePermission(folderUri = null, sdkInt = 29))
+        assertFalse(needsLegacyStoragePermission(folderUri = "content://tree/custom", sdkInt = 24))
     }
 }
 

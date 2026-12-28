@@ -6,72 +6,76 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.media.projection.MediaProjectionManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.widget.Toast
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
-import androidx.lifecycle.ViewModelProvider
+import com.ogh.app.data.SecureDestinationStorage
+import com.ogh.app.data.SettingsRepository
+import com.ogh.app.oauth.GoogleTokenRevoker
 import com.ogh.app.oauth.OAuthConfig
 import com.ogh.app.oauth.OAuthManager
 import com.ogh.app.oauth.TokenManager
 import com.ogh.app.oauth.TwitchDeviceAuthClient
 import com.ogh.app.oauth.YouTubeApiClient
-import com.ogh.app.oauth.GoogleTokenRevoker
-import com.ogh.app.data.SecureDestinationStorage
-import com.ogh.app.data.SettingsRepository
-import com.ogh.app.viewmodel.StreamViewModel
 import com.ogh.app.ui.StreamPreview
+import com.ogh.app.viewmodel.StreamViewModel
+import com.ogh.shared.domain.AudioSettings
+import com.ogh.shared.domain.DestinationType
+import com.ogh.shared.domain.LocalRecordingItem
+import com.ogh.shared.domain.RecordingPolicy
+import com.ogh.shared.domain.RecordingState
+import com.ogh.shared.domain.StreamState
+import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.VideoSettings
+import com.ogh.shared.domain.VideoSource
 import com.ogh.shared.ui.AboutScreen
 import com.ogh.shared.ui.AboutUiState
 import com.ogh.shared.ui.AccountsScreen
-import com.ogh.shared.ui.PreviewScreen
-import com.ogh.shared.ui.PreviewUiState
 import com.ogh.shared.ui.DestinationFormScreen
 import com.ogh.shared.ui.DestinationsScreen
+import com.ogh.shared.ui.PreviewScreen
+import com.ogh.shared.ui.PreviewUiState
+import com.ogh.shared.ui.RecordingsScreen
 import com.ogh.shared.ui.SettingsScreen
 import com.ogh.shared.ui.navigation.NavTab
 import com.ogh.shared.ui.navigation.OghNavigationBar
 import com.ogh.shared.ui.navigation.Screen
 import com.ogh.shared.ui.theme.OghTheme
-import com.ogh.shared.domain.StreamingProvider
-import com.ogh.shared.domain.DestinationType
-import com.ogh.shared.domain.AudioSettings
-import com.ogh.shared.domain.StreamState
-import com.ogh.shared.domain.VideoSettings
-import com.ogh.shared.domain.VideoSource
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.suspendCoroutine
@@ -80,10 +84,11 @@ import kotlin.coroutines.suspendCoroutine
  * Main entry point for the Ogh application.
  *
  * Handles:
- * - Runtime permission requests (audio, notifications)
+ * - Runtime permission requests (audio, notifications, camera, legacy storage)
  * - Starting the [ScreenCaptureService] as a foreground service
  * - Launching the MediaProjection permission dialog
  * - OAuth authentication flow for streaming providers
+ * - Selecting/browsing the local recording folder and playing saved MP4s
  * - Hosting the Compose UI with screen navigation
  *
  * Navigation is handled via simple state — no navigation library needed
@@ -107,11 +112,23 @@ class MainActivity : ComponentActivity() {
     private var pendingCameraSource: VideoSource? = null
     private var pendingLiveScreenSwitch = false
     private var pendingLiveAudioSettings: AudioSettings? = null
+    private var pendingRecordingStart = false
+    private var pendingStoragePermissionForLibrary = false
 
     private val previewServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             previewServiceBound = true
-            previewServiceReady = ScreenCaptureService.instance != null
+            val service = ScreenCaptureService.instance
+            previewServiceReady = service != null
+            if (service != null) {
+                val snapshot = service.snapshot()
+                if (snapshot.isStreaming) service.connectionCallback = viewModel
+                if (snapshot.isRecording || snapshot.recordingState == RecordingState.SAVING) {
+                    service.recordingCallback = viewModel
+                }
+                viewModel.syncFromService(snapshot)
+                service.retryPendingPublicationsAsync()
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -148,6 +165,7 @@ class MainActivity : ComponentActivity() {
         val isLiveSwitch = pendingLiveScreenSwitch
         pendingLiveScreenSwitch = false
         val pendingAudio = pendingLiveAudioSettings
+        val isRecordingStart = pendingRecordingStart
 
         if (result.resultCode == RESULT_OK && result.data != null) {
             when {
@@ -167,6 +185,11 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                isRecordingStart && continuesRecordingStart(viewModel.recordingState.value) -> {
+                    pendingRecordingStart = false
+                    startCaptureServiceForRecording(result.resultCode, result.data)
+                }
+
                 continuesGoLive(viewModel.streamState.value) -> {
                     resolveEndpointsAndStartService(
                         result.resultCode,
@@ -175,11 +198,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
         } else {
-            if (pendingAudio != null) {
-                pendingLiveAudioSettings = null
-                viewModel.reportLiveAudioFailure("Screen capture permission denied")
-            } else if (!isLiveSwitch && continuesGoLive(viewModel.streamState.value)) {
-                viewModel.preparationFailed("Screen capture permission denied", isError = false)
+            when {
+                pendingAudio != null -> {
+                    pendingLiveAudioSettings = null
+                    viewModel.reportLiveAudioFailure("Screen capture permission denied")
+                }
+
+                isRecordingStart -> {
+                    pendingRecordingStart = false
+                    if (continuesRecordingStart(viewModel.recordingState.value)) {
+                        viewModel.recordingPreparationFailed(
+                            "Screen capture permission denied",
+                            isError = false,
+                        )
+                    }
+                }
+
+                !isLiveSwitch && continuesGoLive(viewModel.streamState.value) -> {
+                    viewModel.preparationFailed("Screen capture permission denied", isError = false)
+                }
             }
             Toast.makeText(this, "Screen capture permission denied", Toast.LENGTH_SHORT).show()
         }
@@ -203,9 +240,28 @@ class MainActivity : ComponentActivity() {
                     Toast.LENGTH_SHORT,
                 ).show()
             }
-
             return@registerForActivityResult
         }
+
+        if (pendingRecordingStart) {
+            if (!continuesRecordingStart(viewModel.recordingState.value)) {
+                pendingRecordingStart = false
+                return@registerForActivityResult
+            }
+            if (granted) {
+                checkCameraPermissionAndContinue()
+            } else {
+                pendingRecordingStart = false
+                viewModel.recordingPreparationFailed("Audio permission denied", isError = false)
+                Toast.makeText(
+                    this,
+                    "Audio permission is required for the selected sources",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            return@registerForActivityResult
+        }
+
         if (!continuesGoLive(viewModel.streamState.value)) return@registerForActivityResult
 
         if (granted) {
@@ -234,12 +290,68 @@ class MainActivity : ComponentActivity() {
             }
             return@registerForActivityResult
         }
+
+        if (pendingRecordingStart) {
+            if (!continuesRecordingStart(viewModel.recordingState.value)) {
+                pendingRecordingStart = false
+                return@registerForActivityResult
+            }
+            if (granted) {
+                requestProjectionOrStart()
+            } else {
+                pendingRecordingStart = false
+                viewModel.recordingPreparationFailed("Camera permission denied", isError = false)
+                Toast.makeText(this, "Camera permission is required for camera recording", Toast.LENGTH_SHORT).show()
+            }
+            return@registerForActivityResult
+        }
+
         if (!continuesGoLive(viewModel.streamState.value)) return@registerForActivityResult
         if (granted) {
             requestProjectionOrStart()
         } else {
             viewModel.preparationFailed("Camera permission denied", isError = false)
             Toast.makeText(this, "Camera permission is required for camera streaming", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Legacy storage permission used only on Android 7.0–9 (API 24–28) for default Movies/Ogh. */
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (pendingStoragePermissionForLibrary) {
+            pendingStoragePermissionForLibrary = false
+            refreshRecordings()
+            if (!granted) {
+                Toast.makeText(
+                    this,
+                    "Storage permission is required to view Movies/Ogh on this Android version",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+            return@registerForActivityResult
+        }
+
+        if (!pendingRecordingStart || !continuesRecordingStart(viewModel.recordingState.value)) {
+            pendingRecordingStart = false
+            return@registerForActivityResult
+        }
+
+        if (granted) {
+            if (isSessionLive()) {
+                pendingRecordingStart = false
+                viewModel.startPreparedRecording(applicationContext, resultCode = null, data = null)
+            } else {
+                checkAudioPermissionAndStart()
+            }
+        } else {
+            pendingRecordingStart = false
+            viewModel.recordingPreparationFailed("Storage permission denied", isError = false)
+            Toast.makeText(
+                this,
+                "Storage permission is required to save recordings to Movies/Ogh",
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
@@ -262,12 +374,39 @@ class MainActivity : ComponentActivity() {
         viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(pauseImageUri = uri.toString()))
     }
 
+    /** Keeps persistable read+write access to a custom local recording folder via SAF. */
+    private val recordingFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        uri ?: return@registerForActivityResult
+        val previous = viewModel.videoSettings.value.recordingFolderUri?.toUri()
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching {
+            contentResolver.takePersistableUriPermission(uri, flags)
+        }.onFailure {
+            Toast.makeText(this, "Could not keep access to that folder", Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
+        }
+        // Persist the new URI before releasing the old grant so a failure cannot leave an orphan setting.
+        viewModel.updateVideoSettings(
+            viewModel.videoSettings.value.copy(recordingFolderUri = uri.toString()),
+        )
+        if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
+    }
+
     /** Handles notification permission request result (Android 13+). */
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         // Continue regardless — notifications are nice-to-have, not blocking
-        if (continuesGoLive(viewModel.streamState.value)) checkAudioPermissionAndStart()
+        when {
+            pendingRecordingStart && continuesRecordingStart(viewModel.recordingState.value) -> {
+                checkLegacyStoragePermissionAndStartRecording()
+            }
+            continuesGoLive(viewModel.streamState.value) -> {
+                checkAudioPermissionAndStart()
+            }
+        }
     }
 
     /** Handles OAuth redirect after user authenticates in browser. */
@@ -366,13 +505,18 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 combine(
                     viewModel.streamState,
+                    viewModel.recordingState,
                     viewModel.videoSettings,
                     viewModel.settingsLoaded,
-                ) { state, video, settingsLoaded ->
-                    Triple(state, video, settingsLoaded)
-                }.collect { (state, video, settingsLoaded) ->
+                ) { state, recordingState, video, settingsLoaded ->
+                    listOf(state, recordingState, video, settingsLoaded)
+                }.collect { values ->
+                    val state = values[0] as StreamState
+                    val recordingState = values[1] as RecordingState
+                    val video = values[2] as VideoSettings
+                    val settingsLoaded = values[3] as Boolean
                     applyWindowPolicy(
-                        isActive = state.locksConfiguration,
+                        isActive = RecordingPolicy.locksConfiguration(state, recordingState),
                         videoSettings = video,
                         settingsLoaded = settingsLoaded,
                     )
@@ -384,6 +528,11 @@ class MainActivity : ComponentActivity() {
             val streamState by viewModel.streamState.collectAsStateWithLifecycle()
             val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
             val streamingStats by viewModel.streamingStats.collectAsStateWithLifecycle()
+            val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
+            val recordingStatusMessage by viewModel.recordingStatusMessage.collectAsStateWithLifecycle()
+            val recordingElapsedSeconds by viewModel.recordingElapsedSeconds.collectAsStateWithLifecycle()
+            val isVideoPaused by viewModel.isVideoPaused.collectAsStateWithLifecycle()
+            val recordingsUiState by viewModel.recordingsUiState.collectAsStateWithLifecycle()
             val isSourceSwitching by viewModel.isSourceSwitching.collectAsStateWithLifecycle()
             val destinationStatuses by viewModel.destinationStatuses.collectAsStateWithLifecycle()
             val destinations by viewModel.destinationRepository.destinations.collectAsStateWithLifecycle()
@@ -391,18 +540,22 @@ class MainActivity : ComponentActivity() {
             val audioSettings by viewModel.audioSettings.collectAsStateWithLifecycle()
             val streamMetadata by viewModel.streamMetadata.collectAsStateWithLifecycle()
             val connectedAccounts by tokenManager.accounts.collectAsStateWithLifecycle()
+            val isConfigLocked = RecordingPolicy.locksConfiguration(streamState, recordingState)
 
-            LaunchedEffect(destinations.isEmpty(), streamState) {
-                when {
-                    streamState.locksConfiguration -> currentScreen = Screen.PREVIEW
-                    destinations.isEmpty() && currentScreen == Screen.PREVIEW -> {
-                        currentScreen = Screen.SETTINGS
-                    }
+            LaunchedEffect(isConfigLocked) {
+                if (isConfigLocked) {
+                    currentScreen = Screen.PREVIEW
+                }
+            }
+
+            LaunchedEffect(currentScreen, videoSettings.recordingFolderUri) {
+                if (currentScreen == Screen.RECORDINGS) {
+                    refreshRecordings()
                 }
             }
 
             OghTheme {
-                val showNavigationBar = !streamState.locksConfiguration && currentScreen in setOf(
+                val showNavigationBar = !isConfigLocked && currentScreen in setOf(
                     Screen.PREVIEW,
                     Screen.SETTINGS,
                     Screen.ABOUT,
@@ -421,9 +574,9 @@ class MainActivity : ComponentActivity() {
                         if (showNavigationBar) {
                             OghNavigationBar(
                                 currentScreen = currentScreen,
-                                canNavigateToStream = destinations.isNotEmpty(),
+                                canNavigateToStream = true,
                                 onTabSelected = { tab ->
-                                    if (!streamState.locksConfiguration) {
+                                    if (!isConfigLocked) {
                                         val targetScreen = when (tab) {
                                             NavTab.STREAM -> Screen.PREVIEW
                                             NavTab.SETTINGS -> Screen.SETTINGS
@@ -459,11 +612,17 @@ class MainActivity : ComponentActivity() {
                                     availableVideoSources = availableVideoSources,
                                     isSourceSwitching = isSourceSwitching,
                                     destinationStatuses = destinationStatuses,
+                                    recordingState = recordingState,
+                                    recordingStatusMessage = recordingStatusMessage,
+                                    recordingElapsedSeconds = recordingElapsedSeconds,
+                                    isVideoPaused = isVideoPaused,
                                 ),
                                 previewContent = { modifier ->
                                     StreamPreview(
                                         videoSettings = videoSettings,
                                         streamState = streamState,
+                                        recordingState = recordingState,
+                                        isVideoPaused = isVideoPaused,
                                         enabledDestinationCount = destinations.count { it.enabled },
                                         serviceReady = previewServiceReady,
                                         modifier = modifier,
@@ -478,6 +637,8 @@ class MainActivity : ComponentActivity() {
                                 onPauseVideo = viewModel::pauseVideo,
                                 onResumeVideo = viewModel::resumeVideo,
                                 onOpenDestinations = { navigateToConfiguration(Screen.DESTINATIONS) },
+                                onStartRecording = { onStartRecordingRequested() },
+                                onStopRecording = { viewModel.stopLocalRecording() },
                             )
                             Screen.DESTINATIONS -> DestinationsScreen(
                                 destinations = destinations,
@@ -525,6 +686,28 @@ class MainActivity : ComponentActivity() {
                                 onAddDestination = { navigateToConfiguration(Screen.ADD_DESTINATION) },
                                 onNavigateAccounts = { navigateToConfiguration(Screen.ACCOUNTS) },
                                 onConnectProvider = ::connectProvider,
+                                onChooseRecordingFolder = { recordingFolderLauncher.launch(null) },
+                                onUseDefaultRecordingFolder = { clearRecordingFolder() },
+                                onNavigateRecordings = { navigateToConfiguration(Screen.RECORDINGS) },
+                            )
+                            Screen.RECORDINGS -> RecordingsScreen(
+                                state = recordingsUiState,
+                                onRefresh = ::refreshRecordings,
+                                onPlay = ::playRecording,
+                                onDelete = { item ->
+                                    viewModel.deleteRecording(
+                                        applicationContext,
+                                        item,
+                                        videoSettings.recordingFolderUri,
+                                    )
+                                },
+                                onRequestPermission = {
+                                    pendingStoragePermissionForLibrary = true
+                                    storagePermissionLauncher.launch(
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                                    )
+                                },
+                                onBack = { navigateBack() },
                             )
                             Screen.ACCOUNTS -> AccountsScreen(
                                 connectedAccounts = connectedAccounts,
@@ -579,12 +762,14 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Keeps permission and consent requests attributable after recreation, so a
-     * result for a preview or live-session request is never mistaken for Go Live.
+     * result for a preview, recording, or live-session request is never mistaken for Go Live.
      */
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PENDING_CAMERA_SOURCE, pendingCameraSource?.name)
         outState.putBoolean(STATE_PENDING_LIVE_SCREEN_SWITCH, pendingLiveScreenSwitch)
+        outState.putBoolean(STATE_PENDING_RECORDING_START, pendingRecordingStart)
+        outState.putBoolean(STATE_PENDING_STORAGE_FOR_LIBRARY, pendingStoragePermissionForLibrary)
         pendingLiveAudioSettings?.let { settings ->
             outState.putBooleanArray(
                 STATE_PENDING_LIVE_AUDIO,
@@ -597,6 +782,8 @@ class MainActivity : ComponentActivity() {
         pendingCameraSource = state.getString(STATE_PENDING_CAMERA_SOURCE)
             ?.let { name -> VideoSource.entries.firstOrNull { it.name == name } }
         pendingLiveScreenSwitch = state.getBoolean(STATE_PENDING_LIVE_SCREEN_SWITCH)
+        pendingRecordingStart = state.getBoolean(STATE_PENDING_RECORDING_START)
+        pendingStoragePermissionForLibrary = state.getBoolean(STATE_PENDING_STORAGE_FOR_LIBRARY)
         pendingLiveAudioSettings = state.getBooleanArray(STATE_PENDING_LIVE_AUDIO)
             ?.takeIf { it.size == 2 }
             ?.let { (microphone, systemAudio) ->
@@ -614,7 +801,7 @@ class MainActivity : ComponentActivity() {
     private fun navigateBack() {
         currentScreen = when (currentScreen) {
             Screen.ADD_DESTINATION, Screen.EDIT_DESTINATION -> Screen.DESTINATIONS
-            Screen.DESTINATIONS, Screen.ACCOUNTS -> Screen.SETTINGS
+            Screen.DESTINATIONS, Screen.ACCOUNTS, Screen.RECORDINGS -> Screen.SETTINGS
             Screen.ABOUT -> if (viewModel.destinationRepository.count() > 0 && previousRootScreen != Screen.ABOUT) {
                 previousRootScreen
             } else {
@@ -631,23 +818,27 @@ class MainActivity : ComponentActivity() {
 
     /** Keeps session-affecting setup immutable from preparation through stop. */
     private fun navigateToConfiguration(screen: Screen) {
-        if (!viewModel.streamState.value.locksConfiguration) {
+        if (!viewModel.isConfigurationLocked) {
             currentScreen = screen
         }
     }
 
+    private fun isSessionLive(): Boolean =
+        viewModel.streamState.value in setOf(StreamState.STREAMING, StreamState.PAUSED) ||
+            viewModel.recordingState.value == RecordingState.RECORDING
+
     private fun onMicrophoneToggleRequested() {
         val current = viewModel.audioSettings.value
-        val updated = current.copy(
-            enableMicrophone = !current.enableMicrophone,
-        )
+        val updated = current.copy(enableMicrophone = !current.enableMicrophone)
 
-        if (viewModel.streamState.value !in setOf(
-                StreamState.STREAMING,
-                StreamState.PAUSED,
-            )
-        ) {
+        if (!isSessionLive()) {
             viewModel.toggleMicrophone()
+            return
+        }
+
+        if (!viewModel.canUpdateLiveAudio(updated)) {
+            viewModel.reportLiveAudioFailure(STOP_RECORDING_TO_ENABLE_AUDIO)
+            Toast.makeText(this, STOP_RECORDING_TO_ENABLE_AUDIO, Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -656,16 +847,16 @@ class MainActivity : ComponentActivity() {
 
     private fun onSystemAudioToggleRequested() {
         val current = viewModel.audioSettings.value
-        val updated = current.copy(
-            enableSystemAudio = !current.enableSystemAudio,
-        )
+        val updated = current.copy(enableSystemAudio = !current.enableSystemAudio)
 
-        if (viewModel.streamState.value !in setOf(
-                StreamState.STREAMING,
-                StreamState.PAUSED,
-            )
-        ) {
+        if (!isSessionLive()) {
             viewModel.toggleSystemAudio()
+            return
+        }
+
+        if (!viewModel.canUpdateLiveAudio(updated)) {
+            viewModel.reportLiveAudioFailure(STOP_RECORDING_TO_ENABLE_AUDIO)
+            Toast.makeText(this, STOP_RECORDING_TO_ENABLE_AUDIO, Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -746,7 +937,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onVideoSourceRequested(source: VideoSource) {
-        if (viewModel.streamState.value == com.ogh.shared.domain.StreamState.PREPARING) return
+        if (viewModel.streamState.value == StreamState.PREPARING ||
+            viewModel.recordingState.value == RecordingState.PREPARING
+        ) {
+            return
+        }
         if (source.usesCamera) {
             if (!hasCamera(source)) {
                 Toast.makeText(this, "The selected camera is unavailable", Toast.LENGTH_SHORT).show()
@@ -764,12 +959,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applyRequestedVideoSource(source: VideoSource) {
-        val state = viewModel.streamState.value
-        if (state in setOf(
-                com.ogh.shared.domain.StreamState.STREAMING,
-                com.ogh.shared.domain.StreamState.PAUSED,
-            )
-        ) {
+        if (isSessionLive()) {
             if (source == VideoSource.SCREEN &&
                 ScreenCaptureService.instance?.hasMediaProjection() != true
             ) {
@@ -901,7 +1091,57 @@ class MainActivity : ComponentActivity() {
         }
         if (!viewModel.beginPreparing()) return
 
+        pendingRecordingStart = false
         continueStreamingPermissionFlow()
+    }
+
+    /** Called when the user taps "Record". Zero destinations is allowed. */
+    private fun onStartRecordingRequested() {
+        val error = viewModel.validateForRecording()
+        if (error != null) {
+            Toast.makeText(this, error, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!viewModel.beginRecordingPreparing()) return
+
+        pendingRecordingStart = true
+        if (isSessionLive()) {
+            checkLegacyStoragePermissionAndStartRecording()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+
+        checkLegacyStoragePermissionAndStartRecording()
+    }
+
+    private fun checkLegacyStoragePermissionAndStartRecording() {
+        val needsLegacyStorage = needsLegacyStoragePermission(
+            folderUri = viewModel.videoSettings.value.recordingFolderUri,
+            sdkInt = Build.VERSION.SDK_INT,
+        ) && ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
+        ) != PackageManager.PERMISSION_GRANTED
+
+        if (needsLegacyStorage) {
+            pendingStoragePermissionForLibrary = false
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            return
+        }
+
+        if (isSessionLive()) {
+            pendingRecordingStart = false
+            viewModel.startPreparedRecording(applicationContext, resultCode = null, data = null)
+        } else {
+            checkAudioPermissionAndStart()
+        }
     }
 
     private suspend fun resolveProviderEndpoints(): Map<DestinationType, String> =
@@ -983,7 +1223,12 @@ class MainActivity : ComponentActivity() {
             if (!hasCamera(videoSettings.source)) {
                 val message =
                     "The selected ${videoSettings.source.displayName.lowercase()} is unavailable"
-                viewModel.preparationFailed(message)
+                if (pendingRecordingStart) {
+                    pendingRecordingStart = false
+                    viewModel.recordingPreparationFailed(message)
+                } else {
+                    viewModel.preparationFailed(message)
+                }
                 Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 return
             }
@@ -1013,13 +1258,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestProjectionOrStart() {
-        if (requiresMediaProjection(
-                viewModel.videoSettings.value,
-                viewModel.audioSettings.value,
-                Build.VERSION.SDK_INT,
-            )
-        ) {
+        val needsProjection = requiresMediaProjection(
+            viewModel.videoSettings.value,
+            viewModel.audioSettings.value,
+            Build.VERSION.SDK_INT,
+        ) && ScreenCaptureService.instance?.hasMediaProjection() != true
+
+        if (needsProjection) {
             screenCaptureLauncher.launch(mediaProjectionManager.createScreenCaptureIntent())
+        } else if (pendingRecordingStart) {
+            pendingRecordingStart = false
+            startCaptureServiceForRecording(resultCode = null, data = null)
         } else {
             resolveEndpointsAndStartService(resultCode = null, data = null)
         }
@@ -1042,20 +1291,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startCaptureService(resultCode: Int?, data: Intent?) {
-        val video = viewModel.videoSettings.value
-        val audio = viewModel.audioSettings.value
-        val needsProjection = requiresMediaProjection(video, audio, Build.VERSION.SDK_INT)
-        val serviceIntent = ScreenCaptureService.startIntent(
-            this,
-            usesMediaProjection = needsProjection,
-            usesCamera = video.source.usesCamera,
-            usesMicrophone = audio.enableMicrophone,
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
-        }
+        val serviceIntent = createCaptureServiceIntent()
+        launchCaptureService(serviceIntent)
 
         lifecycleScope.launch {
             repeat(SERVICE_START_ATTEMPTS) {
@@ -1071,9 +1308,75 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun startCaptureServiceForRecording(resultCode: Int?, data: Intent?) {
+        val serviceIntent = createCaptureServiceIntent()
+        launchCaptureService(serviceIntent)
+
+        lifecycleScope.launch {
+            repeat(SERVICE_START_ATTEMPTS) {
+                if (ScreenCaptureService.instance != null) {
+                    viewModel.startPreparedRecording(applicationContext, resultCode, data)
+                    return@launch
+                }
+                delay(SERVICE_START_POLL_MS)
+            }
+            viewModel.recordingPreparationFailed("Failed to start recording service")
+            stopService(serviceIntent)
+            Toast.makeText(this@MainActivity, "Failed to start recording service", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun createCaptureServiceIntent(): Intent {
+        val video = viewModel.videoSettings.value
+        val audio = viewModel.audioSettings.value
+        val needsProjection = requiresMediaProjection(video, audio, Build.VERSION.SDK_INT)
+        return ScreenCaptureService.startIntent(
+            this,
+            usesMediaProjection = needsProjection,
+            usesCamera = video.source.usesCamera,
+            usesMicrophone = audio.enableMicrophone,
+        )
+    }
+
+    private fun launchCaptureService(serviceIntent: Intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+    }
+
+    private fun refreshRecordings() {
+        val folderUri = viewModel.videoSettings.value.recordingFolderUri
+        val needsPermission = needsLegacyStoragePermission(folderUri, Build.VERSION.SDK_INT) &&
+            ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) != PackageManager.PERMISSION_GRANTED
+        viewModel.loadRecordings(
+            context = applicationContext,
+            folderUri = folderUri,
+            needsStoragePermission = needsPermission,
+        )
+    }
+
+    private fun playRecording(item: LocalRecordingItem) {
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(item.contentUri.toUri(), "video/mp4")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "No video player app found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun clearPauseImage() {
         viewModel.videoSettings.value.pauseImageUri?.toUri()?.let(::releasePauseImagePermission)
         viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(pauseImageUri = null))
+    }
+
+    private fun clearRecordingFolder() {
+        viewModel.videoSettings.value.recordingFolderUri?.toUri()?.let(::releaseRecordingFolderPermission)
+        viewModel.updateVideoSettings(viewModel.videoSettings.value.copy(recordingFolderUri = null))
     }
 
     private fun openExternalUrl(url: String) {
@@ -1090,6 +1393,15 @@ class MainActivity : ComponentActivity() {
             contentResolver.releasePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+    }
+
+    private fun releaseRecordingFolderPermission(uri: Uri) {
+        runCatching {
+            contentResolver.releasePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
         }
     }
@@ -1112,16 +1424,18 @@ class MainActivity : ComponentActivity() {
 
     private fun onStopStreamRequested() {
         viewModel.stopStreaming()
-        ScreenCaptureService.instance?.stopSelf()
     }
 
     private companion object {
         const val TOKEN_EXPIRY_SKEW_MS = 60_000L
         const val SERVICE_START_ATTEMPTS = 30
         const val SERVICE_START_POLL_MS = 100L
+        const val STOP_RECORDING_TO_ENABLE_AUDIO = "Stop recording to enable audio"
         const val STATE_PENDING_CAMERA_SOURCE = "pending_camera_source"
         const val STATE_PENDING_LIVE_SCREEN_SWITCH = "pending_live_screen_switch"
         const val STATE_PENDING_LIVE_AUDIO = "pending_live_audio"
+        const val STATE_PENDING_RECORDING_START = "pending_recording_start"
+        const val STATE_PENDING_STORAGE_FOR_LIBRARY = "pending_storage_for_library"
     }
 }
 
@@ -1131,8 +1445,15 @@ class MainActivity : ComponentActivity() {
  */
 internal fun continuesGoLive(state: StreamState): Boolean = state == StreamState.PREPARING
 
+/** Permission results advance recording startup only while a Record request is preparing. */
+internal fun continuesRecordingStart(state: RecordingState): Boolean = state == RecordingState.PREPARING
+
+/** Whether legacy WRITE_EXTERNAL_STORAGE is required for default Movies/Ogh (API 24–28). */
+internal fun needsLegacyStoragePermission(folderUri: String?, sdkInt: Int): Boolean =
+    folderUri.isNullOrBlank() && sdkInt < Build.VERSION_CODES.Q
+
 /** Returns whether the selected capture sources require Android audio permission. */
-internal fun requiresRecordAudio(audioSettings: com.ogh.shared.domain.AudioSettings): Boolean =
+internal fun requiresRecordAudio(audioSettings: AudioSettings): Boolean =
     audioSettings.enableMicrophone || audioSettings.enableSystemAudio
 
 /**
@@ -1151,7 +1472,7 @@ internal fun requiresMediaProjection(
     videoSettings: VideoSettings,
     audioSettings: AudioSettings,
     sdkInt: Int,
-): Boolean = videoSettings.source == com.ogh.shared.domain.VideoSource.SCREEN ||
+): Boolean = videoSettings.source == VideoSource.SCREEN ||
     (audioSettings.enableSystemAudio && sdkInt >= Build.VERSION_CODES.Q)
 
 /** Maps Android camera capabilities to the facing-based inputs RootEncoder opens safely. */
