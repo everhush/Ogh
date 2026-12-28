@@ -12,6 +12,18 @@ public device flow. A capable browser is still required for provider sign-in.
 The name **Ogh** comes from Sanskrit *ogha* (ओघ): a stream, current, torrent, or
 continuous flow. It is pronounced approximately “ohg.”
 
+## Showcase :
+
+> By [Manul Sahu](https://github.com/manulsahu)
+
+
+<div align="center">
+
+https://github.com/user-attachments/assets/9e8a16a1-34c3-4eb8-af97-001fa7e13671
+
+</div>
+
+
 <h3 align="center">A collaborative effort by</h3>
 
 <table align="center">
@@ -33,16 +45,6 @@ continuous flow. It is pronounced approximately “ohg.”
   </tr>
 </table>
 
-## Showcase :
-
-> By [Manul Sahu](https://github.com/manulsahu)
-
-
-<div align="center">
-
-https://github.com/user-attachments/assets/9e8a16a1-34c3-4eb8-af97-001fa7e13671
-
-</div>
 
 ## Features
 
