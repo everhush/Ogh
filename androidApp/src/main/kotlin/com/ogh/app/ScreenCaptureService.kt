@@ -49,6 +49,7 @@ import com.ogh.shared.domain.VideoDimensions
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.domain.VideoSource
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -329,7 +330,8 @@ class ScreenCaptureService : Service() {
         if (detached != null || hasPendingFinalization) {
             val secondaryEncoder = secondaryRecordingEncoder
             val secondarySurface = secondaryRecordingSurface
-            clearSecondaryRecordingSinkState()
+            val (markGlDetached, markEncoderStopped) = createSecondaryReleaseCoordinator(secondarySurface)
+            clearSecondaryRecordingSinkState(onScreenDetached = markGlDetached)
             // Avoid blocking the main thread in AsyncBaseRecordController.stopRecord();
             // stop RTMP/preview now and let the background worker finish stopping/releasing.
             stopStream()
@@ -357,7 +359,7 @@ class ScreenCaptureService : Service() {
                         }
                     } finally {
                         runCatching { secondaryEncoder?.stop() }
-                        runCatching { secondarySurface?.release() }
+                        markEncoderStopped()
                         controllerForDestroy.endSecondaryVideoRecording()
                         controllerForDestroy.clearStopPending()
                     }
@@ -963,15 +965,25 @@ class ScreenCaptureService : Service() {
         }
 
         val alreadyStreaming = isStreaming()
-        val resolvedDimensions = RecordingResolutionResolver.resolveForRecording(
-            context = applicationContext,
-            videoSettings = if (alreadyStreaming) {
-                videoSettings.copy(source = selectedVideoSource)
-            } else {
-                videoSettings
-            },
-            windowBounds = windowBounds,
-        )
+        val resolvedDimensions = runCatching {
+            RecordingResolutionResolver.resolveForRecording(
+                context = applicationContext,
+                videoSettings = if (alreadyStreaming) {
+                    videoSettings.copy(source = selectedVideoSource)
+                } else {
+                    videoSettings
+                },
+                windowBounds = windowBounds,
+            )
+        }.getOrElse { error ->
+            Log.e(TAG, "Failed to resolve adaptive recording dimensions", error)
+            finalizeDetachedHandleInBackground(handle)
+            if (!alreadyStreaming && !pendingStreamPreparation) {
+                finishSession()
+            }
+            return error.message?.takeIf(String::isNotBlank)
+                ?: "Selected resolution is not supported for recording"
+        }
         if (!alreadyStreaming) {
             val targetCount = enabledDestinationCount.coerceAtLeast(1)
             if (!configureDestinations(targetCount)) {
@@ -1049,6 +1061,7 @@ class ScreenCaptureService : Service() {
             }
         }
 
+        var recordStarted = false
         return try {
             recordController.setPendingFileDescriptor(handle.fileDescriptor)
             recordController.setOnFirstSampleWritten { markHandleMuxedIfCurrent(handle) }
@@ -1062,12 +1075,14 @@ class ScreenCaptureService : Service() {
                 secondaryRecordingDimensions = resolvedDimensions
                 recordController.beginSecondaryVideoRecording()
                 multiStream.startRecord(handle.filePath, tracks, listener)
+                recordStarted = true
                 attachSecondaryRecordingSink(inputSurface, resolvedDimensions)
                 encoder.start()
                 multiStream.requestKeyframe()
                 encoder.requestKeyframe()
             } else {
                 multiStream.startRecord(handle.filePath, tracks, listener)
+                recordStarted = true
                 multiStream.requestKeyframe()
             }
             projectionCallbackHandler.removeCallbacks(storageCheckRunnable)
@@ -1077,23 +1092,32 @@ class ScreenCaptureService : Service() {
             null
         } catch (error: Throwable) {
             Log.e(TAG, "Failed to start local recording", error)
-            releaseSecondaryRecordingEncoderSynchronously()
-            recordController.setPendingFileDescriptor(null)
-            recordController.setOnFirstSampleWritten(null)
-            synchronized(recordingHandleLock) {
-                if (activeRecordingHandle === handle) activeRecordingHandle = null
-            }
-            recordingHasAudioTrack = false
-            recordingStartedElapsedMs = 0L
-            recordingState = RecordingState.ERROR
-            recordingStatusMessage = "Could not start recording"
-            finalizeDetachedHandleInBackground(handle)
-            if (!isStreaming()) {
-                finishSession()
+            if (recordStarted) {
+                stopLocalRecordingIfCurrent(
+                    handle = handle,
+                    reason = "Could not start recording",
+                    isError = true,
+                )
+                null
             } else {
-                updateNotification(activeNotificationText())
+                releaseSecondaryRecordingEncoderSynchronously()
+                recordController.setPendingFileDescriptor(null)
+                recordController.setOnFirstSampleWritten(null)
+                synchronized(recordingHandleLock) {
+                    if (activeRecordingHandle === handle) activeRecordingHandle = null
+                }
+                recordingHasAudioTrack = false
+                recordingStartedElapsedMs = 0L
+                recordingState = RecordingState.ERROR
+                recordingStatusMessage = "Could not start recording"
+                finalizeDetachedHandleInBackground(handle)
+                if (!isStreaming()) {
+                    finishSession()
+                } else {
+                    updateNotification(activeNotificationText())
+                }
+                "Could not start recording"
             }
-            "Could not start recording"
         }
     }
 
@@ -1140,7 +1164,8 @@ class ScreenCaptureService : Service() {
         val controllerForStop = recordController
         val secondaryEncoder = secondaryRecordingEncoder
         val secondarySurface = secondaryRecordingSurface
-        clearSecondaryRecordingSinkState()
+        val (markGlDetached, markEncoderStopped) = createSecondaryReleaseCoordinator(secondarySurface)
+        clearSecondaryRecordingSinkState(onScreenDetached = markGlDetached)
         // AsyncBaseRecordController.stopRecord() calls runBlocking { muxerJob.join() } and
         // MediaMuxer.stop()/release(), while BitrateManager dispatches to Dispatchers.Main.
         // Always stop the muxer off the main thread to avoid UI stalls and Main deadlocks.
@@ -1172,7 +1197,7 @@ class ScreenCaptureService : Service() {
                         }
                     } finally {
                         runCatching { secondaryEncoder?.stop() }
-                        runCatching { secondarySurface?.release() }
+                        markEncoderStopped()
                         controllerForStop.endSecondaryVideoRecording()
                         controllerForStop.clearStopPending()
                         projectionCallbackHandler.post { releaseCaptureHardwareIfIdle() }
@@ -1185,7 +1210,7 @@ class ScreenCaptureService : Service() {
                 }
             } catch (error: Throwable) {
                 runCatching { secondaryEncoder?.stop() }
-                runCatching { secondarySurface?.release() }
+                markEncoderStopped()
                 controllerForStop.endSecondaryVideoRecording()
                 controllerForStop.clearStopPending()
                 projectionCallbackHandler.post { releaseCaptureHardwareIfIdle() }
@@ -1502,7 +1527,7 @@ class ScreenCaptureService : Service() {
             true
         }.getOrElse { error ->
             Log.e(TAG, "Failed to switch video source", error)
-            detachSecondaryRecordingSink()
+            detachSecondaryRecordingSink {}
             selectedVideoSource = previousSource
             if (createdProjection != null && previousProjection == null) {
                 closeScreenSource()
@@ -1723,16 +1748,25 @@ class ScreenCaptureService : Service() {
         attachSecondaryRecordingSink(surface, dimensions)
     }
 
-    private fun detachSecondaryRecordingSink() {
-        val surface = secondaryRecordingSurface ?: return
-        screenSource?.detachSecondarySurface(surface)
+    private fun detachSecondaryRecordingSink(onScreenDetached: (() -> Unit)? = null) {
+        val surface = secondaryRecordingSurface
+        if (surface == null) {
+            onScreenDetached?.invoke()
+            return
+        }
         if (::multiStream.isInitialized) {
             runCatching { multiStream.getGlInterface().removeMultiPreviewSurface(surface) }
         }
+        val source = screenSource
+        if (source != null) {
+            source.detachSecondarySurface(surface, onScreenDetached)
+        } else {
+            onScreenDetached?.invoke()
+        }
     }
 
-    private fun clearSecondaryRecordingSinkState() {
-        detachSecondaryRecordingSink()
+    private fun clearSecondaryRecordingSinkState(onScreenDetached: (() -> Unit)? = null) {
+        detachSecondaryRecordingSink(onScreenDetached)
         secondaryRecordingEncoder = null
         secondaryRecordingSurface = null
         secondaryRecordingDimensions = null
@@ -1741,10 +1775,29 @@ class ScreenCaptureService : Service() {
     private fun releaseSecondaryRecordingEncoderSynchronously() {
         val encoder = secondaryRecordingEncoder
         val surface = secondaryRecordingSurface
-        clearSecondaryRecordingSinkState()
+        val (markGlDetached, markEncoderStopped) = createSecondaryReleaseCoordinator(surface)
+        clearSecondaryRecordingSinkState(onScreenDetached = markGlDetached)
         runCatching { encoder?.stop() }
-        runCatching { surface?.release() }
+        markEncoderStopped()
         recordController.endSecondaryVideoRecording()
+    }
+
+    private fun createSecondaryReleaseCoordinator(surface: Surface?): Pair<() -> Unit, () -> Unit> {
+        val encoderStopped = AtomicBoolean(false)
+        val glDetached = AtomicBoolean(false)
+        val surfaceReleased = AtomicBoolean(false)
+        fun maybeRelease() {
+            if (encoderStopped.get() && glDetached.get() && surfaceReleased.compareAndSet(false, true)) {
+                runCatching { surface?.release() }
+            }
+        }
+        return {
+            glDetached.set(true)
+            maybeRelease()
+        } to {
+            encoderStopped.set(true)
+            maybeRelease()
+        }
     }
 
     private fun secondaryPreviewConfig(dimensions: VideoDimensions) = MultiPreviewConfig(

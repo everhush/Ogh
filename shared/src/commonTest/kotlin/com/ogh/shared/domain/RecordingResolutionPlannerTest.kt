@@ -3,6 +3,7 @@ package com.ogh.shared.domain
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class RecordingResolutionPlannerTest {
@@ -32,6 +33,35 @@ class RecordingResolutionPlannerTest {
             maxQuality = Resolution.FHD_1080,
         )
         assertEquals(VideoDimensions(720, 1600), dims)
+    }
+
+    @Test
+    fun screenResolution_rejectsSourceSmallerThanCodecMinimums_andPreservesExactBoundary() {
+        val capabilities = EncoderVideoCapabilities(
+            minWidth = 128,
+            maxWidth = 1920,
+            minHeight = 128,
+            maxHeight = 1920,
+            widthAlignment = 2,
+            heightAlignment = 2,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            RecordingResolutionPlanner.resolveScreenDimensions(
+                sourceWidth = 100,
+                sourceHeight = 100,
+                maxQuality = Resolution.HD_720,
+                capabilities = capabilities,
+            )
+        }
+        assertEquals(
+            VideoDimensions(128, 128),
+            RecordingResolutionPlanner.resolveScreenDimensions(
+                sourceWidth = 128,
+                sourceHeight = 128,
+                maxQuality = Resolution.HD_720,
+                capabilities = capabilities,
+            ),
+        )
     }
 
     @Test
@@ -140,9 +170,38 @@ class RecordingResolutionPlannerTest {
             VideoDimensions(1920, 1080),
         )
         assertEquals(
-            VideoDimensions(1280, 720),
+            VideoDimensions(960, 540),
             RecordingResolutionPlanner.resolveCameraDimensions(sizes, Resolution.QHD_540),
         )
+    }
+
+    @Test
+    fun cameraResolution_scalesIntoEncoderBounds_andRejectsWhenNoSizeIsSupported() {
+        val constrainedEncoder = EncoderVideoCapabilities(
+            minWidth = 64,
+            maxWidth = 1280,
+            minHeight = 64,
+            maxHeight = 720,
+            widthAlignment = 2,
+            heightAlignment = 2,
+        )
+        assertEquals(
+            VideoDimensions(1280, 720),
+            RecordingResolutionPlanner.resolveCameraDimensions(
+                supportedCameraSizes = listOf(VideoDimensions(1920, 1080)),
+                maxQuality = Resolution.FHD_1080,
+                capabilities = constrainedEncoder,
+                isSizeSupported = { w, h -> w <= 1280 && h <= 720 },
+            ),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            RecordingResolutionPlanner.resolveCameraDimensions(
+                supportedCameraSizes = listOf(VideoDimensions(1920, 1080)),
+                maxQuality = Resolution.FHD_1080,
+                capabilities = constrainedEncoder,
+                isSizeSupported = { _, _ -> false },
+            )
+        }
     }
 
     @Test

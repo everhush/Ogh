@@ -63,8 +63,19 @@ object RecordingResolutionPlanner {
         // Never upscale beyond the available screen/window or exceed quality/encoder bounds.
         val rawUpperW = min(sourceWidth, min(qualityMaxW, capabilities.maxWidth))
         val rawUpperH = min(sourceHeight, min(qualityMaxH, capabilities.maxHeight))
-        val maxW = max(minW, floorToMultiple(rawUpperW, alignW))
-        val maxH = max(minH, floorToMultiple(rawUpperH, alignH))
+        val alignedUpperW = floorToMultiple(rawUpperW, alignW)
+        val alignedUpperH = floorToMultiple(rawUpperH, alignH)
+        require(
+            alignedUpperW >= minW &&
+                alignedUpperH >= minH &&
+                minW <= capabilities.maxWidth &&
+                minH <= capabilities.maxHeight,
+        ) {
+            "No recording dimensions fit ${sourceWidth}x$sourceHeight within codec bounds " +
+                "${capabilities.minWidth}x${capabilities.minHeight}..${capabilities.maxWidth}x${capabilities.maxHeight}"
+        }
+        val maxW = alignedUpperW
+        val maxH = alignedUpperH
 
         val sourceAspect = sourceWidth.toDouble() / sourceHeight.toDouble()
         val scale = min(1.0, min(maxW.toDouble() / sourceWidth, maxH.toDouble() / sourceHeight))
@@ -133,7 +144,12 @@ object RecordingResolutionPlanner {
             }
         }
 
-        return bestDims ?: fallbackDims ?: VideoDimensions(startW, startH)
+        return bestDims
+            ?: fallbackDims
+            ?: VideoDimensions(startW, startH).takeIf { isSizeSupported(it.width, it.height) }
+            ?: throw IllegalArgumentException(
+                "No encoder-supported dimensions fit ${sourceWidth}x$sourceHeight within ${maxQuality.label}",
+            )
     }
 
     fun resolveCameraDimensions(
@@ -147,17 +163,8 @@ object RecordingResolutionPlanner {
         val alignW = evenAlignment(capabilities.widthAlignment)
         val alignH = evenAlignment(capabilities.heightAlignment)
 
-        val encoderEligible = supportedCameraSizes.filter { size ->
-            size.width % alignW == 0 &&
-                size.height % alignH == 0 &&
-                size.width in capabilities.minWidth..capabilities.maxWidth &&
-                size.height in capabilities.minHeight..capabilities.maxHeight &&
-                isSizeSupported(size.width, size.height)
-        }
-        val pool = encoderEligible.ifEmpty {
-            supportedCameraSizes.filter { it.width % 2 == 0 && it.height % 2 == 0 }
-        }
-        if (pool.isEmpty()) {
+        val validCameraSizes = supportedCameraSizes.filter { it.width > 0 && it.height > 0 }
+        if (validCameraSizes.isEmpty()) {
             return resolveScreenDimensions(
                 sourceWidth = maxQuality.width,
                 sourceHeight = maxQuality.height,
@@ -167,12 +174,18 @@ object RecordingResolutionPlanner {
             )
         }
 
-        val withinCap = pool.filter { size ->
-            max(size.width, size.height) <= longCap && min(size.width, size.height) <= shortCap
+        val directMatch = validCameraSizes.filter { size ->
+            size.width % alignW == 0 &&
+                size.height % alignH == 0 &&
+                size.width in capabilities.minWidth..capabilities.maxWidth &&
+                size.height in capabilities.minHeight..capabilities.maxHeight &&
+                max(size.width, size.height) <= longCap &&
+                min(size.width, size.height) <= shortCap &&
+                isSizeSupported(size.width, size.height)
         }
-        if (withinCap.isNotEmpty()) {
+        if (directMatch.isNotEmpty()) {
             val qualityAspect = maxQuality.width.toDouble() / maxQuality.height.toDouble()
-            return withinCap.maxWith(
+            return directMatch.maxWith(
                 compareBy<VideoDimensions> { it.width.toLong() * it.height.toLong() }
                     .thenByDescending {
                         val aspect = max(it.width, it.height).toDouble() / min(it.width, it.height).toDouble()
@@ -181,7 +194,25 @@ object RecordingResolutionPlanner {
             )
         }
 
-        return pool.minBy { it.width.toLong() * it.height.toLong() }
+        // No raw camera size fits both encoder constraints and the recording quality cap;
+        // scale a supported sensor size into encoder-validated bounds without upscaling.
+        val sortedCandidates = validCameraSizes.sortedBy { it.width.toLong() * it.height.toLong() }
+        for (candidate in sortedCandidates) {
+            val scaled = runCatching {
+                resolveScreenDimensions(
+                    sourceWidth = candidate.width,
+                    sourceHeight = candidate.height,
+                    maxQuality = maxQuality,
+                    capabilities = capabilities,
+                    isSizeSupported = isSizeSupported,
+                )
+            }.getOrNull()
+            if (scaled != null) return scaled
+        }
+
+        throw IllegalArgumentException(
+            "No encoder-supported camera recording dimensions fit within ${maxQuality.label}",
+        )
     }
 
     private fun evenAlignment(alignment: Int): Int {

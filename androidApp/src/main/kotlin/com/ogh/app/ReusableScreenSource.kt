@@ -11,6 +11,7 @@ import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.util.Log
 import android.view.Display
 import android.view.Surface
 import com.pedro.encoder.input.gl.SurfaceManager
@@ -24,6 +25,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -157,8 +159,17 @@ internal class ReusableScreenSource(
     /** Detaches primary stream output while preserving the grant's sole VirtualDisplay. */
     override fun stop() {
         if (closed) return
-        runOnGlSync {
-            stopPrimaryOnGl()
+        runCatching {
+            runOnGlSync {
+                stopPrimaryOnGl()
+            }
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to stop primary screen output synchronously; scheduling cleanup", error)
+            handler.post {
+                runCatching {
+                    if (!closed) stopPrimaryOnGl()
+                }
+            }
         }
     }
 
@@ -198,11 +209,35 @@ internal class ReusableScreenSource(
         }
     }
 
-    fun detachSecondarySurface(surface: Surface? = null) {
-        if (closed) return
-        runOnGlSync {
-            if (surface != null && secondarySurface !== surface) return@runOnGlSync
-            detachSecondaryOnGl()
+    fun detachSecondarySurface(
+        surface: Surface? = null,
+        onDetached: (() -> Unit)? = null,
+    ): Boolean {
+        return try {
+            runOnGlSync(allowWhenClosed = true) {
+                if (surface == null || secondarySurface === surface) {
+                    detachSecondaryOnGl()
+                }
+            }
+            onDetached?.invoke()
+            true
+        } catch (error: Throwable) {
+            if (onDetached == null) throw error
+            Log.e(TAG, "Failed to detach secondary surface synchronously; deferring cleanup", error)
+            val posted = handler.post {
+                runCatching {
+                    if (surface == null || secondarySurface === surface) {
+                        detachSecondaryOnGl()
+                    }
+                }.onFailure { cleanupError ->
+                    Log.e(TAG, "Deferred secondary surface detach failed", cleanupError)
+                }
+                onDetached.invoke()
+            }
+            if (!posted) {
+                onDetached.invoke()
+            }
+            false
         }
     }
 
@@ -215,8 +250,15 @@ internal class ReusableScreenSource(
         if (unregisterCallback) {
             runCatching { mediaProjection.unregisterCallback(projectionCallback) }
         }
-        runOnGlSync(allowWhenClosed = true) {
-            releaseAllOnGl()
+        runCatching {
+            runOnGlSync(allowWhenClosed = true) {
+                releaseAllOnGl()
+            }
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to release screen source synchronously on close", error)
+            handler.post {
+                runCatching { releaseAllOnGl() }
+            }
         }
         handlerThread.quitSafely()
     }
@@ -512,23 +554,52 @@ internal class ReusableScreenSource(
         }
         val latch = CountDownLatch(1)
         val failure = AtomicReference<Throwable?>(null)
+        val started = AtomicBoolean(false)
+        val cancelled = AtomicBoolean(false)
         val posted = handler.post {
+            if (cancelled.get() || !started.compareAndSet(false, true)) {
+                latch.countDown()
+                return@post
+            }
             try {
                 if (!closed || allowWhenClosed) {
                     block()
                 }
             } catch (error: Throwable) {
-                failure.set(error)
+                if (cancelled.get()) {
+                    Log.e(TAG, "Screen source GL task failed after caller timed out", error)
+                } else {
+                    failure.set(error)
+                }
             } finally {
                 latch.countDown()
             }
         }
-        if (!posted) return
-        latch.await(GL_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!posted) {
+            if (allowWhenClosed) {
+                Log.w(TAG, "Screen source GL handler unavailable during close")
+                return
+            }
+            throw IllegalStateException("Screen source GL thread is unavailable")
+        }
+        val completed = try {
+            latch.await(GL_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            cancelled.set(true)
+            started.compareAndSet(false, true)
+            Thread.currentThread().interrupt()
+            throw IllegalStateException("Interrupted waiting for screen source GL thread", interrupted)
+        }
+        if (!completed) {
+            cancelled.set(true)
+            started.compareAndSet(false, true)
+            throw IllegalStateException("Timed out waiting for screen source GL thread")
+        }
         failure.get()?.let { throw it }
     }
 
     private companion object {
+        const val TAG = "ReusableScreenSource"
         const val FORCE_RENDER_INTERVAL_MS = 66L
         const val GL_SYNC_TIMEOUT_MS = 2_000L
 

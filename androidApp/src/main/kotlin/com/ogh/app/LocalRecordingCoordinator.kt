@@ -205,6 +205,7 @@ internal class PendingPublicationQueue(
  * process deaths cannot race finalization or sweep recoverable recordings.
  */
 internal object LocalRecordingCoordinator {
+    private val sweepLock = Any()
     private val stagingLock = Any()
     private val inFlightStagingPaths = mutableSetOf<String>()
     private val recoveringInterruptedPaths = mutableSetOf<String>()
@@ -273,8 +274,22 @@ internal object LocalRecordingCoordinator {
     fun retryPendingAndSweep(context: Context) {
         val appContext = context.applicationContext
         val bridge = AndroidRecordingStorageBridge(appContext)
-        val queue = pendingQueue(appContext)
-        val activeStaging = activeStagingTracker(appContext)
+        retryPendingAndSweep(
+            queue = pendingQueue(appContext),
+            activeStaging = activeStagingTracker(appContext),
+            bridge = bridge,
+            finalizeRecovering = { handle -> LocalRecordingStorage.finalizeRecordingHandle(bridge, handle) },
+            finalizeRetry = { handle -> LocalRecordingStorage.finalizeRecordingHandle(appContext, handle) },
+        )
+    }
+
+    internal fun retryPendingAndSweep(
+        queue: PendingPublicationQueue,
+        activeStaging: ActiveStagingTracker,
+        bridge: RecordingStorageBridge,
+        finalizeRecovering: (LocalRecordingHandle) -> FinalizeResult,
+        finalizeRetry: (LocalRecordingHandle) -> FinalizeResult,
+    ) = synchronized(sweepLock) {
         val interrupted = synchronized(stagingLock) {
             activeStaging.snapshot().filter { handle ->
                 val path = handle.stagingFile?.absolutePath
@@ -289,7 +304,7 @@ internal object LocalRecordingCoordinator {
                 handles = interrupted,
                 queue = queue,
                 activeStaging = activeStaging,
-                finalize = { handle -> LocalRecordingStorage.finalizeRecordingHandle(bridge, handle) },
+                finalize = finalizeRecovering,
             )
         } finally {
             synchronized(stagingLock) {
@@ -301,7 +316,7 @@ internal object LocalRecordingCoordinator {
 
         val batch = queue.acquireRetryBatch()
         for (handle in batch) {
-            val result = LocalRecordingStorage.finalizeRecordingHandle(appContext, handle)
+            val result = finalizeRetry(handle)
             val remove = result !is FinalizeResult.PublicationFailed
             queue.finishRetry(handle, remove = remove)
         }
@@ -357,5 +372,27 @@ internal object LocalRecordingCoordinator {
         val appContext = context.applicationContext
         return pendingQueue(appContext).pendingStagedSafUris() +
             activeStagingTracker(appContext).activeStagedSafUris()
+    }
+
+    fun protectedSafGrantUris(context: Context): Set<String> {
+        val appContext = context.applicationContext
+        return protectedSafGrantUris(
+            queue = pendingQueue(appContext),
+            activeStaging = activeStagingTracker(appContext),
+        )
+    }
+
+    internal fun protectedSafGrantUris(
+        queue: PendingPublicationQueue,
+        activeStaging: ActiveStagingTracker,
+    ): Set<String> = buildSet {
+        queue.snapshotPending().forEach { handle ->
+            handle.folderUri?.let(::add)
+            handle.safUri?.let(::add)
+        }
+        activeStaging.snapshot().forEach { handle ->
+            handle.folderUri?.let(::add)
+            handle.safUri?.let(::add)
+        }
     }
 }

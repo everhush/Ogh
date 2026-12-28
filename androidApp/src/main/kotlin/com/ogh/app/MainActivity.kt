@@ -409,7 +409,12 @@ class MainActivity : ComponentActivity() {
             try {
                 saved = viewModel.updateRecordingFolderUri(uri.toString())
                 if (saved) {
-                    if (previous != null && previous != uri) releaseRecordingFolderPermission(previous)
+                    if (previous != null &&
+                        previous != uri &&
+                        previous.toString() !in LocalRecordingCoordinator.protectedSafGrantUris(applicationContext)
+                    ) {
+                        releaseRecordingFolderPermission(previous)
+                    }
                 } else {
                     Toast.makeText(
                         this@MainActivity,
@@ -418,7 +423,10 @@ class MainActivity : ComponentActivity() {
                     ).show()
                 }
             } finally {
-                if (!saved && previous != uri) {
+                if (!saved &&
+                    previous != uri &&
+                    uri.toString() !in LocalRecordingCoordinator.protectedSafGrantUris(applicationContext)
+                ) {
                     releaseRecordingFolderPermission(uri)
                 }
             }
@@ -1437,7 +1445,11 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val saved = viewModel.updateRecordingFolderUri(null)
             if (saved) {
-                if (previous != null) releaseRecordingFolderPermission(previous)
+                if (previous != null &&
+                    previous.toString() !in LocalRecordingCoordinator.protectedSafGrantUris(applicationContext)
+                ) {
+                    releaseRecordingFolderPermission(previous)
+                }
             } else {
                 Toast.makeText(
                     this@MainActivity,
@@ -1476,13 +1488,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun reconcilePersistedFolderGrants(settings: VideoSettings) {
-        val currentFolder = settings.recordingFolderUri
-        val currentPauseImage = settings.pauseImageUri
+        val protectedUris = buildSet {
+            settings.recordingFolderUri?.let(::add)
+            settings.pauseImageUri?.let(::add)
+            addAll(LocalRecordingCoordinator.protectedSafGrantUris(applicationContext))
+        }
         contentResolver.persistedUriPermissions
             .filter { perm ->
-                perm.isWritePermission &&
-                    perm.uri.toString() != currentFolder &&
-                    perm.uri.toString() != currentPauseImage
+                perm.isWritePermission && perm.uri.toString() !in protectedUris
             }
             .forEach { perm -> releaseRecordingFolderPermission(perm.uri) }
     }

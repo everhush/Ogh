@@ -13,6 +13,9 @@ import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -624,6 +627,131 @@ class LocalRecordingStorageTest {
                 mimeType = "video/mp4",
                 displayName = "video",
             ),
+        )
+    }
+
+    @Test
+    fun retryPendingAndSweep_serializesConcurrentSweepsAcrossRecoveryAndRetry() {
+        val stagingDir = File(tempFolder.root, "staging").apply { mkdirs() }
+        val stagedFile = File(stagingDir, "concurrent.mp4").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val handle = LocalRecordingHandle(
+            descriptor = null,
+            safUri = "content://saf/doc/concurrent",
+            stagingFile = stagedFile,
+            filePath = stagedFile.absolutePath,
+            displayName = stagedFile.name,
+            folderUri = "content://tree/custom",
+            hasMuxedFrames = true,
+        )
+        val bridge = FakeStorageBridge(
+            root = tempFolder.root,
+            validationForHandle = { candidate ->
+                val file = candidate.stagingFile
+                if (file != null && file.exists()) Mp4Validation.PLAYABLE else Mp4Validation.INVALID
+            },
+        )
+        val activeStaging = ActiveStagingTracker(InMemoryPendingStore())
+        val pendingQueue = PendingPublicationQueue(InMemoryPendingStore())
+        pendingQueue.recordIfFailed(FinalizeResult.PublicationFailed(handle, "Interrupted"))
+        activeStaging.register(handle)
+
+        val recoveryEntered = CountDownLatch(1)
+        val allowRecoveryFinish = CountDownLatch(1)
+        val secondSweepStarted = CountDownLatch(1)
+        val secondSweepFinished = CountDownLatch(1)
+        val retryCount = AtomicInteger(0)
+
+        val firstThread = Thread {
+            LocalRecordingCoordinator.retryPendingAndSweep(
+                queue = pendingQueue,
+                activeStaging = activeStaging,
+                bridge = bridge,
+                finalizeRecovering = { h ->
+                    recoveryEntered.countDown()
+                    allowRecoveryFinish.await(5, TimeUnit.SECONDS)
+                    LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34)
+                },
+                finalizeRetry = { h ->
+                    retryCount.incrementAndGet()
+                    LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34)
+                },
+            )
+        }
+        firstThread.start()
+        assertTrue(recoveryEntered.await(5, TimeUnit.SECONDS))
+
+        val secondThread = Thread {
+            secondSweepStarted.countDown()
+            LocalRecordingCoordinator.retryPendingAndSweep(
+                queue = pendingQueue,
+                activeStaging = activeStaging,
+                bridge = bridge,
+                finalizeRecovering = { h ->
+                    LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34)
+                },
+                finalizeRetry = { h ->
+                    retryCount.incrementAndGet()
+                    LocalRecordingStorage.finalizeRecordingHandle(bridge, h, sdkInt = 34)
+                },
+            )
+            secondSweepFinished.countDown()
+        }
+        secondThread.start()
+        assertTrue(secondSweepStarted.await(5, TimeUnit.SECONDS))
+        // Second sweep must block behind sweepLock until first sweep finishes recovery + retry.
+        assertFalse(secondSweepFinished.await(150, TimeUnit.MILLISECONDS))
+
+        allowRecoveryFinish.countDown()
+        firstThread.join(5_000)
+        assertTrue(secondSweepFinished.await(5, TimeUnit.SECONDS))
+        secondThread.join(5_000)
+
+        assertEquals(0, retryCount.get())
+        assertTrue(bridge.deletedSafUris.isEmpty())
+        assertFalse(stagedFile.exists())
+        assertTrue(pendingQueue.snapshotPending().isEmpty())
+        assertTrue(activeStaging.snapshot().isEmpty())
+    }
+
+    @Test
+    fun protectedSafGrantUris_retainsFolderAndDocumentUrisAcrossQueueAndActiveStaging() {
+        val pendingQueue = PendingPublicationQueue(InMemoryPendingStore())
+        val activeStaging = ActiveStagingTracker(InMemoryPendingStore())
+
+        pendingQueue.recordIfFailed(
+            FinalizeResult.PublicationFailed(
+                LocalRecordingHandle(
+                    descriptor = null,
+                    safUri = "content://saf/doc/queued",
+                    filePath = "content://saf/doc/queued",
+                    displayName = "queued.mp4",
+                    folderUri = "content://tree/queued-folder",
+                    hasMuxedFrames = true,
+                ),
+                "retry pending",
+            ),
+        )
+        activeStaging.register(
+            LocalRecordingHandle(
+                descriptor = null,
+                safUri = "content://saf/doc/active",
+                stagingFile = File(tempFolder.root, "staging/active.mp4"),
+                filePath = File(tempFolder.root, "staging/active.mp4").absolutePath,
+                displayName = "active.mp4",
+                folderUri = "content://tree/active-folder",
+                hasMuxedFrames = false,
+            ),
+        )
+
+        val protected = LocalRecordingCoordinator.protectedSafGrantUris(pendingQueue, activeStaging)
+        assertEquals(
+            setOf(
+                "content://tree/queued-folder",
+                "content://saf/doc/queued",
+                "content://tree/active-folder",
+                "content://saf/doc/active",
+            ),
+            protected,
         )
     }
 }
