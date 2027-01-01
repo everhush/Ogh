@@ -48,4 +48,23 @@ class GoogleTokenRevokerTest {
         assertEquals(500, error.statusCode)
         assertEquals(false, error.message.orEmpty().contains("sensitive response"))
     }
+
+    @Test
+    fun revoke_treatsAlreadyInvalidTokenAsRevoked() {
+        server.enqueue(
+            MockResponse().setResponseCode(400)
+                .setBody("""{"error":"invalid_token","error_description":"Token expired or revoked"}"""),
+        )
+
+        revoker.revoke("expired-refresh-token")
+    }
+
+    @Test
+    fun revoke_rejectsOtherBadRequests() {
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"invalid_request"}"""))
+
+        val error = assertFailsWith<GoogleRevocationException> { revoker.revoke("private-refresh-token") }
+
+        assertEquals(400, error.statusCode)
+    }
 }

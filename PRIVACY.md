@@ -38,8 +38,11 @@ encrypted with AES-256-GCM using a non-exportable key in Android Keystore. Ogh
 does not place tokens or stream keys in diagnostics or application logs.
 
 Video, audio, and stream-metadata preferences are stored in private Android
-DataStore files. If the user chooses a custom pause image, Ogh stores a
-persistent read-only document URI so it can display that image during a stream.
+DataStore files. The on/off preference for each connected provider destination,
+with a random identifier of the sign-in it belongs to, is stored encrypted with
+that provider's account information. If the user chooses a custom pause image,
+Ogh stores a persistent read-only document URI so it can display that image
+during a stream.
 The image remains with the user's document provider; Ogh does not copy or upload
 it. Choosing the default logo releases Ogh's retained URI permission.
 
@@ -54,9 +57,15 @@ is retained until the user disconnects that provider, clears Ogh's application
 data, or uninstalls Ogh.
 
 Disconnecting a provider requests revocation and then deletes Ogh's local
-tokens and account information. YouTube users can also
-revoke access from their
-[Google Account connections page](https://myaccount.google.com/connections).
+tokens, account information, and saved destination switch choice together. If
+that cannot be stored, the tokens and account information are kept, Ogh reports
+the failure, and Disconnect can be retried. If Ogh cannot tell whether the write
+reached storage, it keeps the tokens for the retry and may delete the saved
+switch choice. Removing an earlier sign-in leaves the active account's switch
+as stored. If Twitch cannot confirm the revocation, Ogh keeps the sign-in and
+shows a warning naming that account until the user confirms removing Ogh from
+it in Twitch's settings. YouTube users
+can also revoke access from their [Google Account connections page](https://myaccount.google.com/connections).
 
 ## User choices
 

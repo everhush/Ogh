@@ -23,7 +23,6 @@ import net.openid.appauth.TokenRequest
  */
 class OAuthManager(
     private val context: Context,
-    private val tokenManager: TokenManager,
 ) {
     companion object {
         private const val TAG = "OAuthManager"
@@ -63,7 +62,8 @@ class OAuthManager(
     }
 
     /**
-     * Handles the OAuth redirect response after user authenticates.
+     * Handles the OAuth redirect response after user authenticates. [onSuccess] receives the new
+     * sign-in's account; the caller decides when to store it.
      */
     fun handleAuthResponse(
         intent: Intent,
@@ -109,31 +109,24 @@ class OAuthManager(
                 expiresAtMs = tokenResponse.accessTokenExpirationTime ?: 0,
             )
 
-            if (!tokenManager.saveAccount(account)) {
-                onError("Secure token storage is unavailable")
-                return@performTokenRequest
-            }
             Log.i(TAG, "Token exchange successful for ${provider.displayName}")
             onSuccess(account)
         }
     }
 
     /**
-     * Refreshes an expired access token.
+     * Refreshes the expired access token of [account]. [onSuccess] receives the new token and its
+     * expiry time; the caller saves them for that sign-in only if it is still the stored one.
      */
     fun refreshToken(
-        provider: StreamingProvider,
-        onSuccess: (String) -> Unit,
+        account: ProviderAccount,
+        onSuccess: (accessToken: String, expiresAtMs: Long) -> Unit,
         onError: (String) -> Unit,
     ) {
+        val provider = account.provider
         require(provider == StreamingProvider.YOUTUBE) {
             "Twitch refresh tokens are managed by TwitchDeviceAuthClient"
         }
-        val account = tokenManager.getAccount(provider) ?: run {
-            onError("No account found for ${provider.displayName}")
-            return
-        }
-
         val refreshToken = account.refreshToken ?: run {
             onError("No refresh token available")
             return
@@ -157,22 +150,13 @@ class OAuthManager(
                 return@performTokenRequest
             }
 
-            if (tokenResponse?.accessToken != null) {
-                tokenManager.updateAccessToken(
-                    provider,
-                    tokenResponse.accessToken!!,
-                    tokenResponse.accessTokenExpirationTime ?: 0,
-                )
-                onSuccess(tokenResponse.accessToken!!)
+            val accessToken = tokenResponse?.accessToken
+            if (accessToken != null) {
+                onSuccess(accessToken, tokenResponse.accessTokenExpirationTime ?: 0)
             } else {
                 onError("Empty token refresh response")
             }
         }
-    }
-
-    fun disconnect(provider: StreamingProvider) {
-        tokenManager.removeAccount(provider)
-        Log.i(TAG, "Disconnected ${provider.displayName}")
     }
 
     fun dispose() {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.ogh.shared.ui.theme.OghColors
 import com.ogh.shared.domain.ProviderAccount
 import com.ogh.shared.domain.StreamingProvider
+import com.ogh.shared.domain.UnconfirmedRevocation
 
 /**
  * Account management screen.
@@ -33,6 +35,9 @@ fun AccountsScreen(
     onConnect: (StreamingProvider) -> Unit,
     onDisconnect: (StreamingProvider) -> Unit,
     onBack: () -> Unit,
+    pendingRemovals: Set<StreamingProvider> = emptySet(),
+    unconfirmedRevocations: Map<StreamingProvider, List<UnconfirmedRevocation>> = emptyMap(),
+    onAcknowledgeUnconfirmed: (UnconfirmedRevocation) -> Unit = {},
 ) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -83,12 +88,49 @@ fun AccountsScreen(
                 ProviderCard(
                     provider = provider,
                     account = account,
+                    removalPending = provider in pendingRemovals,
                     onConnect = { onConnect(provider) },
                     onDisconnect = { onDisconnect(provider) },
                 )
+                // One notice per sign-in, naming its own account, which can be an earlier sign-in
+                // beside the account shown above.
+                unconfirmedRevocations[provider].orEmpty().forEach { revocation ->
+                    key(revocation.signInId) {
+                        UnconfirmedRevocationNotice(revocation) { onAcknowledgeUnconfirmed(revocation) }
+                    }
+                }
             }
 
             Spacer(Modifier.height(24.dp))
+        }
+    }
+}
+
+/**
+ * Stays until acknowledged, also after a restart: the provider could not confirm that Ogh's access
+ * to the account [revocation] names was removed, and Disconnect does not finish that sign-in before
+ * the user confirms removing Ogh from that account in the provider's settings.
+ */
+@Composable
+private fun UnconfirmedRevocationNotice(revocation: UnconfirmedRevocation, onAcknowledge: () -> Unit) {
+    Card(
+        shape = RoundedCornerShape(8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(
+                text = revocation.instruction,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            TextButton(
+                onClick = onAcknowledge,
+                modifier = Modifier.semantics {
+                    contentDescription = revocation.acknowledgement
+                },
+            ) {
+                Text(revocation.acknowledgement, style = MaterialTheme.typography.labelMedium)
+            }
         }
     }
 }
@@ -97,6 +139,7 @@ fun AccountsScreen(
 private fun ProviderCard(
     provider: StreamingProvider,
     account: ProviderAccount?,
+    removalPending: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
@@ -141,6 +184,17 @@ private fun ProviderCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = OghColors.OnSurfaceMuted,
                     )
+                }
+                if (removalPending) {
+                    // An earlier sign-in's removal is not finished yet, so Disconnect finishes it,
+                    // before any account shown above. Needed for #37: a sign-in and its saved
+                    // switch are removed only once access is really removed, so removals can be
+                    // pending.
+                    Text(
+                        text = "Removal not finished",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
                 } else if (!isConnected) {
                     Text(
                         text = "Not connected",
@@ -151,7 +205,7 @@ private fun ProviderCard(
             }
 
             // Connect / Disconnect button
-            if (isConnected) {
+            if (isConnected || removalPending) {
                 OutlinedButton(
                     onClick = onDisconnect,
                     modifier = Modifier.semantics {

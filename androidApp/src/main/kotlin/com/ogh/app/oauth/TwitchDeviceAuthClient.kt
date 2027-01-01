@@ -39,14 +39,7 @@ class TwitchDeviceAuthClient(
         require(account.provider == StreamingProvider.TWITCH) { "A Twitch account is required" }
         val refreshToken = account.refreshToken
             ?: throw TwitchAuthException("Reconnect Twitch to renew access")
-        val body = FormBody.Builder()
-            .add("client_id", clientId)
-            .add("grant_type", "refresh_token")
-            .add("refresh_token", refreshToken)
-            .build()
-        val result = execute(
-            Request.Builder().url("$identityBaseUrl/token").post(body).build(),
-        )
+        val result = requestRefresh(clientId, refreshToken)
         if (result.code !in 200..299) {
             throw TwitchAuthException("Reconnect Twitch to renew access")
         }
@@ -57,18 +50,70 @@ class TwitchDeviceAuthClient(
         )
     }
 
-    /** Revokes a Twitch access token before its local copy is removed. */
-    fun revoke(clientId: String, accessToken: String) {
+    /**
+     * Revokes the Twitch grant of [account] before its local copy is removed.
+     *
+     * Needed for #37: Disconnect clears the saved switch only once access is really removed, so
+     * this must tell a removed grant apart from one it could not confirm.
+     *
+     * Twitch answers 400 "Invalid token" for an access token it no longer accepts, such as an
+     * expired one or one revoked by an earlier attempt. Its refresh token can still be live, so it
+     * is exchanged and the new access token revoked; when Twitch rejects the refresh token too, no
+     * grant is left and the account counts as revoked. Other failures throw.
+     *
+     * Twitch refresh tokens are single-use, so the exchange consumes the stored one. It starts only
+     * once [beginRenewal] has recorded that it is about to. The rotated tokens are handed to
+     * [keepRotated] before the new access token is revoked, so a revocation that fails can be
+     * retried with them. When [keepRotated] reports that nobody keeps them, the new access token
+     * is not revoked and this throws, since a failure then would leave a live grant with no tokens
+     * to retry with. When [renewalMayBeLost], an earlier exchange of this sign-in may have issued
+     * tokens that were lost before they were saved, so a rejected refresh token does not show
+     * that the grant is gone: this throws [TwitchRevocationUnconfirmedException] instead.
+     */
+    suspend fun revokeAccount(
+        clientId: String,
+        account: ProviderAccount,
+        beginRenewal: suspend (ProviderAccount) -> Boolean = { true },
+        renewalMayBeLost: Boolean = false,
+        keepRotated: suspend (ProviderAccount) -> Boolean = { true },
+    ) {
+        val first = requestRevoke(clientId, account.accessToken)
+        if (first.code in 200..299) return
+        if (!first.hasMessage(400, "Invalid token")) throw TwitchAuthException("Could not revoke Twitch access")
+        val refreshToken = account.refreshToken ?: return
+        if (!beginRenewal(account)) throw TwitchAuthException("Could not record the Twitch renewal")
+        val refreshed = requestRefresh(clientId, refreshToken)
+        if (refreshed.hasMessage(400, "Invalid refresh token")) {
+            if (renewalMayBeLost) throw TwitchRevocationUnconfirmedException()
+            return
+        }
+        if (refreshed.code !in 200..299) throw TwitchAuthException("Could not revoke Twitch access")
+        val rotated = account.copy(
+            accessToken = refreshed.json.getString("access_token"),
+            refreshToken = refreshed.json.optString("refresh_token").ifEmpty { null },
+            expiresAtMs = nowMs() + refreshed.json.optLong("expires_in") * 1_000,
+        )
+        if (!keepRotated(rotated)) throw TwitchAuthException("Could not keep the renewed Twitch tokens")
+        if (requestRevoke(clientId, rotated.accessToken).code !in 200..299) {
+            throw TwitchAuthException("Could not revoke Twitch access")
+        }
+    }
+
+    private fun requestRevoke(clientId: String, accessToken: String): TwitchResponse {
         val body = FormBody.Builder()
             .add("client_id", clientId)
             .add("token", accessToken)
             .build()
-        val result = execute(
-            Request.Builder().url("$identityBaseUrl/revoke").post(body).build(),
-        )
-        if (result.code !in 200..299) {
-            throw TwitchAuthException("Could not revoke Twitch access")
-        }
+        return execute(Request.Builder().url("$identityBaseUrl/revoke").post(body).build())
+    }
+
+    private fun requestRefresh(clientId: String, refreshToken: String): TwitchResponse {
+        val body = FormBody.Builder()
+            .add("client_id", clientId)
+            .add("grant_type", "refresh_token")
+            .add("refresh_token", refreshToken)
+            .build()
+        return execute(Request.Builder().url("$identityBaseUrl/token").post(body).build())
     }
 
     /** Starts device authorization and returns the code the user must approve. */
@@ -214,9 +259,18 @@ private data class TwitchToken(
 
 private data class TwitchUser(val id: String, val displayName: String)
 
-private data class TwitchResponse(val code: Int, val json: JSONObject)
+private data class TwitchResponse(val code: Int, val json: JSONObject) {
+    fun hasMessage(status: Int, message: String): Boolean =
+        code == status && json.optString("message").equals(message, ignoreCase = true)
+}
 
 /** A classified Twitch authorization failure safe to display to the user. */
-class TwitchAuthException(message: String) : Exception(message)
+open class TwitchAuthException(message: String) : Exception(message)
+
+/**
+ * Twitch rejected a refresh token that an earlier exchange may already have used, so Ogh cannot
+ * tell whether the grant is gone.
+ */
+class TwitchRevocationUnconfirmedException : TwitchAuthException("Twitch could not confirm the revocation")
 
 private class TwitchSlowDownException : Exception()
