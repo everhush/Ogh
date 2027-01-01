@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.sp
 import com.ogh.shared.domain.AudioSettings
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.DestinationConnectionStatus
+import com.ogh.shared.domain.RecordingPolicy
+import com.ogh.shared.domain.RecordingState
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.StreamingStats
 import com.ogh.shared.domain.VideoSettings
@@ -92,6 +94,10 @@ data class PreviewUiState(
     val isSourceSwitching: Boolean = false,
     /** Per-destination RTMP state for the current session, keyed by destination ID. */
     val destinationStatuses: Map<String, DestinationConnectionStatus> = emptyMap(),
+    val recordingState: RecordingState = RecordingState.IDLE,
+    val recordingStatusMessage: String? = null,
+    val recordingElapsedSeconds: Long = 0,
+    val isVideoPaused: Boolean = streamState == StreamState.PAUSED,
 )
 
 private val ControlHeight = 56.dp
@@ -114,11 +120,16 @@ fun PreviewScreen(
     onPauseVideo: () -> Unit,
     onResumeVideo: () -> Unit,
     onOpenDestinations: () -> Unit,
+    onStartRecording: () -> Unit = {},
+    onStopRecording: () -> Unit = {},
 ) {
     val isPreparing = state.streamState == StreamState.PREPARING
     val isStreaming = state.streamState == StreamState.STREAMING
-    val isPaused = state.streamState == StreamState.PAUSED
-    val isActive = state.streamState.locksConfiguration
+    val isStreamPaused = state.streamState == StreamState.PAUSED
+    val isStreamActive = state.streamState.locksConfiguration
+    val isRecordingActive = state.recordingState.isActive
+    val isActive = RecordingPolicy.locksConfiguration(state.streamState, state.recordingState)
+    val isPaused = state.isVideoPaused || isStreamPaused
     val isCamera = state.videoSettings.source.usesCamera
     val cameraCount = state.availableVideoSources.count(VideoSource::usesCamera)
 
@@ -133,6 +144,8 @@ fun PreviewScreen(
                     destinations = state.destinations,
                     cameraCount = cameraCount,
                     streamState = state.streamState,
+                    recordingState = state.recordingState,
+                    isVideoPaused = isPaused,
                     isSourceSwitching = state.isSourceSwitching,
                     useSingleRow = useSingleControlRow,
                     onSelectScreen = onSelectScreen,
@@ -144,6 +157,8 @@ fun PreviewScreen(
                     onPauseVideo = onPauseVideo,
                     onResumeVideo = onResumeVideo,
                     onOpenDestinations = onOpenDestinations,
+                    onStartRecording = onStartRecording,
+                    onStopRecording = onStopRecording,
                 )
             },
         ) { innerPadding ->
@@ -173,13 +188,24 @@ fun PreviewScreen(
                                 .align(Alignment.Center),
                         )
                         if (isActive) {
-                            LiveBadge(
-                                streamState = state.streamState,
+                            Row(
                                 modifier = Modifier.align(Alignment.CenterEnd),
-                            )
+                                horizontalArrangement = Arrangement.spacedBy(OghSpacing.Small),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isRecordingActive) {
+                                    RecordingBadge(recordingState = state.recordingState)
+                                }
+                                if (isStreamActive) {
+                                    LiveBadge(streamState = state.streamState)
+                                }
+                            }
                         }
                     }
-                    if (state.streamState != StreamState.IDLE) {
+                    val showStatusCard = state.streamState != StreamState.IDLE ||
+                        state.recordingState != RecordingState.IDLE ||
+                        !state.recordingStatusMessage.isNullOrBlank()
+                    if (showStatusCard) {
                         val summary = summarizeSessionDestinations(
                             state.destinations,
                             state.destinationStatuses,
@@ -187,20 +213,36 @@ fun PreviewScreen(
                         val text = sessionStatusText(
                             statusMessage = state.statusMessage,
                             isSourceSwitching = state.isSourceSwitching,
-                            isLive = isStreaming || isPaused,
+                            isLive = isStreaming || isStreamPaused,
                             summary = summary,
                         )
+                        val showStreamLine = state.streamState != StreamState.IDLE
+                        val primaryMessage = when {
+                            showStreamLine -> text.message
+                            !state.recordingStatusMessage.isNullOrBlank() -> state.recordingStatusMessage
+                            state.recordingState == RecordingState.RECORDING -> "Recording"
+                            state.recordingState == RecordingState.PREPARING -> "Preparing recording…"
+                            state.recordingState == RecordingState.STARTING -> "Starting recording…"
+                            state.recordingState == RecordingState.SAVING -> "Saving recording…"
+                            else -> "Ready to record"
+                        }
                         SessionStatus(
-                            statusMessage = text.message,
+                            statusMessage = primaryMessage,
+                            recordingLine = if (showStreamLine) state.recordingStatusMessage else null,
                             destinationLine = text.destinationLine,
-                            elapsedTime = if (isActive) state.stats.formattedTime else null,
-                            bitrate = if (isActive) state.stats.formattedBitrate else null,
+                            streamElapsedTime = if (isStreamActive) state.stats.formattedTime else null,
+                            recordingElapsedTime = if (isRecordingActive) {
+                                StreamingStats.formatDuration(state.recordingElapsedSeconds)
+                            } else {
+                                null
+                            },
+                            bitrate = if (isStreamActive) state.stats.formattedBitrate else null,
                             problems = summary.problems,
                         )
                     }
                 }
 
-                if (!isStreaming && !isPaused && !isPreparing) {
+                if (!isStreaming && !isPaused && !isPreparing && !isRecordingActive) {
                     Text(
                         text = if (isCamera) "Camera preview" else "Screen capture",
                         style = MaterialTheme.typography.labelLarge,
@@ -224,6 +266,8 @@ private fun PreviewControls(
     destinations: List<Destination>,
     cameraCount: Int,
     streamState: StreamState,
+    recordingState: RecordingState,
+    isVideoPaused: Boolean,
     isSourceSwitching: Boolean,
     useSingleRow: Boolean,
     onSelectScreen: () -> Unit,
@@ -235,11 +279,15 @@ private fun PreviewControls(
     onPauseVideo: () -> Unit,
     onResumeVideo: () -> Unit,
     onOpenDestinations: () -> Unit,
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
 ) {
     val isPreparing = streamState == StreamState.PREPARING
-    val isPaused = streamState == StreamState.PAUSED
-    val isLive = streamState == StreamState.STREAMING || isPaused
-    val canChangeSource = !isPreparing && !isSourceSwitching
+    val isRecordingPreparing = recordingState == RecordingState.PREPARING
+    val isLive = streamState == StreamState.STREAMING || streamState == StreamState.PAUSED
+    val isSessionLocked = RecordingPolicy.locksConfiguration(streamState, recordingState)
+    val isIdleSaving = recordingState == RecordingState.SAVING && !isLive
+    val canChangeSource = !isPreparing && !isRecordingPreparing && !isSourceSwitching && !isIdleSaving
     val enabledDestinations = destinations.filter(Destination::enabled)
     var confirmStop by remember { mutableStateOf(false) }
 
@@ -259,7 +307,7 @@ private fun PreviewControls(
             icon = OghIcon.MICROPHONE,
             offIcon = OghIcon.MICROPHONE_OFF,
             selected = audioSettings.enableMicrophone,
-            enabled = !isPreparing,
+            enabled = !isPreparing && !isRecordingPreparing && !isIdleSaving,
             onClick = onToggleMicrophone,
             modifier = Modifier.weight(0.7f),
         )
@@ -268,7 +316,7 @@ private fun PreviewControls(
             icon = OghIcon.SPEAKER,
             offIcon = OghIcon.SPEAKER_OFF,
             selected = audioSettings.enableSystemAudio,
-            enabled = !isPreparing,
+            enabled = !isPreparing && !isRecordingPreparing && !isIdleSaving,
             onClick = onToggleSystemAudio,
             modifier = Modifier.weight(1.3f),
         )
@@ -276,13 +324,16 @@ private fun PreviewControls(
     val actionControls: @Composable RowScope.() -> Unit = {
         ActionButtons(
             streamState = streamState,
+            recordingState = recordingState,
             isLive = isLive,
             canGoLive = enabledDestinations.isNotEmpty(),
-            isPaused = isPaused,
+            isPaused = isVideoPaused,
             onStartStream = onStartStream,
             onRequestStop = { confirmStop = true },
             onPauseVideo = onPauseVideo,
             onResumeVideo = onResumeVideo,
+            onStartRecording = onStartRecording,
+            onStopRecording = onStopRecording,
         )
     }
 
@@ -296,7 +347,7 @@ private fun PreviewControls(
         ) {
             // Where Go Live will publish. Destinations cannot change during a session,
             // and live per-destination state is shown in the status card instead.
-            if (!streamState.locksConfiguration) {
+            if (!isSessionLocked) {
                 DestinationStrip(
                     enabledDestinations = enabledDestinations,
                     onOpenDestinations = onOpenDestinations,
@@ -430,10 +481,11 @@ private fun RowScope.SourceControls(
     )
 }
 
-/** The action area: Go Live when idle, Hide/Show Video and Stop when live. */
+/** The action area: Go Live/Record when idle, Hide/Show Video, Stop, and Record controls when active. */
 @Composable
 private fun RowScope.ActionButtons(
     streamState: StreamState,
+    recordingState: RecordingState,
     isLive: Boolean,
     canGoLive: Boolean,
     isPaused: Boolean,
@@ -441,43 +493,77 @@ private fun RowScope.ActionButtons(
     onRequestStop: () -> Unit,
     onPauseVideo: () -> Unit,
     onResumeVideo: () -> Unit,
+    onStartRecording: () -> Unit,
+    onStopRecording: () -> Unit,
 ) {
-    if (isLive) {
+    val isRecordingActive = recordingState.isActive
+    val isStreamPreparing = streamState == StreamState.PREPARING
+    val canHideVideo = isLive || recordingState == RecordingState.RECORDING
+    val buttonLabelStyle = MaterialTheme.typography.labelLarge
+    if (canHideVideo) {
         OutlinedButton(
             onClick = if (isPaused) onResumeVideo else onPauseVideo,
             modifier = Modifier.weight(1f).height(ControlHeight),
             shape = MaterialTheme.shapes.large,
             border = BorderStroke(1.dp, OghColors.Outline),
             colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+            contentPadding = PaddingValues(horizontal = 6.dp),
         ) {
             OghIconImage(
                 icon = if (isPaused) OghIcon.EYE else OghIcon.EYE_OFF,
                 tint = LocalContentColor.current,
+                size = 18.dp,
             )
-            Spacer(Modifier.size(OghSpacing.Small))
-            Text(if (isPaused) "Show Video" else "Hide Video", maxLines = 1)
+            Spacer(Modifier.size(OghSpacing.ExtraSmall))
+            Text(
+                text = if (isPaused) "Show Video" else "Hide Video",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = buttonLabelStyle,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 9.sp,
+                    maxFontSize = buttonLabelStyle.fontSize,
+                    stepSize = 0.5.sp,
+                ),
+            )
         }
+    }
+    if (isLive) {
         Button(
             onClick = onRequestStop,
-            modifier = Modifier.weight(1f).height(ControlHeight),
+            modifier = Modifier.weight(0.9f).height(ControlHeight),
             shape = MaterialTheme.shapes.large,
             colors = ButtonDefaults.buttonColors(
                 containerColor = OghColors.Error,
                 contentColor = Color.White,
             ),
+            contentPadding = PaddingValues(horizontal = 6.dp),
         ) {
-            OghIconImage(icon = OghIcon.STOP, tint = Color.White, size = 18.dp)
-            Spacer(Modifier.size(OghSpacing.Small))
+            OghIconImage(icon = OghIcon.STOP, tint = Color.White, size = 16.dp)
+            Spacer(Modifier.size(OghSpacing.ExtraSmall))
             Text("Stop", maxLines = 1)
         }
     } else {
         GoLiveButton(
             streamState = streamState,
-            enabled = canGoLive,
+            enabled = canGoLive &&
+                recordingState != RecordingState.PREPARING &&
+                recordingState != RecordingState.SAVING,
             onClick = onStartStream,
             modifier = Modifier.weight(1f),
         )
     }
+    RecordButton(
+        recordingState = recordingState,
+        enabled = when {
+            recordingState.canStop -> true
+            isRecordingActive -> false
+            isStreamPreparing -> false
+            else -> true
+        },
+        onClick = { if (recordingState.canStop) onStopRecording() else onStartRecording() },
+        modifier = Modifier.weight(0.95f),
+    )
 }
 
 @Composable
@@ -619,10 +705,50 @@ private fun LiveBadge(streamState: StreamState, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun RecordingBadge(recordingState: RecordingState, modifier: Modifier = Modifier) {
+    val isActiveRecording = recordingState == RecordingState.RECORDING
+    val color = if (isActiveRecording) OghColors.Error else OghColors.Warning
+    val pulse by rememberInfiniteTransition(label = "rec_pulse").animateFloat(
+        initialValue = 1f,
+        targetValue = 0.3f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "rec_dot",
+    )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .background(color.copy(alpha = 0.18f), MaterialTheme.shapes.large)
+            .padding(horizontal = 10.dp, vertical = OghSpacing.Small),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .background(
+                    color.copy(alpha = if (isActiveRecording) pulse else 1f),
+                    CircleShape,
+                ),
+        )
+        Spacer(Modifier.size(7.dp))
+        Text(
+            text = when (recordingState) {
+                RecordingState.PREPARING, RecordingState.STARTING -> "REC…"
+                RecordingState.SAVING -> "SAVING"
+                else -> "REC"
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
 private fun SessionStatus(
     statusMessage: String,
+    recordingLine: String?,
     destinationLine: String?,
-    elapsedTime: String?,
+    streamElapsedTime: String?,
+    recordingElapsedTime: String?,
     bitrate: String?,
     problems: List<DestinationProblem>,
     modifier: Modifier = Modifier,
@@ -646,8 +772,17 @@ private fun SessionStatus(
                     color = Color.White,
                     modifier = Modifier.weight(1f),
                 )
-                if (elapsedTime != null) StatItem("Time", elapsedTime)
+                if (streamElapsedTime != null) StatItem("Time", streamElapsedTime)
+                if (recordingElapsedTime != null) StatItem("Rec", recordingElapsedTime)
                 if (bitrate != null) StatItem("Bitrate", bitrate)
+            }
+            if (!recordingLine.isNullOrBlank()) {
+                Text(
+                    text = recordingLine,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = OghColors.OnSurfaceVariant,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
             }
             if (destinationLine != null) {
                 Text(
@@ -758,6 +893,72 @@ private fun GoLiveButton(
             text = if (isPreparing) "Preparing…" else "Go Live",
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            autoSize = TextAutoSize.StepBased(
+                minFontSize = 9.sp,
+                maxFontSize = MaterialTheme.typography.labelLarge.fontSize,
+                stepSize = 0.5.sp,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun RecordButton(
+    recordingState: RecordingState,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isRecordingActive = recordingState.canStop
+    val isBusy = recordingState == RecordingState.PREPARING || recordingState == RecordingState.SAVING
+    val label = when (recordingState) {
+        RecordingState.PREPARING, RecordingState.STARTING -> if (recordingState == RecordingState.STARTING) "Stop Rec" else "Preparing…"
+        RecordingState.RECORDING -> "Stop Rec"
+        RecordingState.SAVING -> "Saving…"
+        else -> "Record"
+    }
+    val labelStyle = MaterialTheme.typography.labelLarge
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.height(ControlHeight),
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(
+            width = if (isRecordingActive) 2.dp else 1.dp,
+            color = if (isRecordingActive) OghColors.Error else OghColors.Outline,
+        ),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (isRecordingActive) OghColors.Error.copy(alpha = 0.22f) else Color.Transparent,
+            contentColor = if (isRecordingActive) Color.White else OghColors.OnSurface,
+            disabledContentColor = OghColors.OnSurfaceMuted,
+        ),
+        contentPadding = PaddingValues(horizontal = 6.dp),
+    ) {
+        if (isBusy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                color = LocalContentColor.current,
+                strokeWidth = 2.dp,
+            )
+        } else {
+            OghIconImage(
+                icon = if (isRecordingActive) OghIcon.STOP else OghIcon.RECORD,
+                tint = if (isRecordingActive) OghColors.Error else LocalContentColor.current,
+                size = 18.dp,
+            )
+        }
+        Spacer(Modifier.size(OghSpacing.ExtraSmall))
+        Text(
+            text = label,
+            style = labelStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            autoSize = TextAutoSize.StepBased(
+                minFontSize = 9.sp,
+                maxFontSize = labelStyle.fontSize,
+                stepSize = 0.5.sp,
+            ),
         )
     }
 }

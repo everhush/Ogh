@@ -232,6 +232,32 @@ class OutputSessionTrackerTest {
         assertFalse(tracker.canReuseCurrent(1))
     }
 
+    @Test
+    fun endCurrentAttempt_ignoresLateCallbacksAndPreventsReuseWhileKeepingPipelineCurrent() {
+        val outputs = tracker.startGeneration(2)
+        val pipeline = tracker.currentPipeline()!!
+        assertFalse(tracker.hasEndedCurrentAttempt())
+
+        tracker.endCurrentAttempt()
+
+        assertTrue(tracker.isCurrent(pipeline))
+        assertTrue(tracker.hasEndedCurrentAttempt())
+        assertFalse(tracker.canReuseCurrent(2))
+
+        outputs[0].onConnectionSuccess()
+        outputs[1].onDisconnect()
+        assertTrue(session.events.isEmpty())
+        assertTrue(endedPipelines.isEmpty())
+
+        // A subsequent Go Live attempt on the same service pipeline allocates a fresh generation.
+        val nextAttempt = tracker.startGeneration(2)
+        assertFalse(tracker.hasEndedCurrentAttempt())
+        assertTrue(tracker.canReuseCurrent(2))
+        nextAttempt[0].onConnectionSuccess()
+        outputs[0].onConnectionFailed("late from previous attempt")
+        assertEquals(listOf("success"), session.events)
+    }
+
     // --- Session-level aggregation for the current pipeline ---
 
     @Test

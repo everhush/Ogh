@@ -19,11 +19,13 @@ class SettingsJsonCodecTest {
             videoSettings = VideoSettings(
                 source = VideoSource.FRONT_CAMERA,
                 resolution = Resolution.FHD_1080,
+                recordingMaxQuality = Resolution.HD_720,
                 fps = 60,
                 bitrate = 6_000_000,
                 lockOrientation = false,
                 keepScreenAwake = false,
                 pauseImageUri = "content://images/pause",
+                recordingFolderUri = "content://com.android.externalstorage.documents/tree/primary%3AMovies%2FCustom",
             ),
             audioSettings = AudioSettings(
                 enableMicrophone = false,
@@ -41,6 +43,14 @@ class SettingsJsonCodecTest {
         )
 
         assertEquals(settings, SettingsJsonCodec.decode(SettingsJsonCodec.encode(settings)))
+    }
+
+    @Test
+    fun decode_missingRecordingFields_defaultsSafely() {
+        val legacyJson = """{"video":{"source":"SCREEN","resolution":"HD_720","fps":30,"bitrate":2500000}}"""
+        val decoded = SettingsJsonCodec.decode(legacyJson)
+        assertEquals(null, decoded.videoSettings.recordingFolderUri)
+        assertEquals(Resolution.FHD_1080, decoded.videoSettings.recordingMaxQuality)
     }
 
     @Test

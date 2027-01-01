@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.ogh.app.ScreenCaptureService
+import com.ogh.shared.domain.RecordingState
 import com.ogh.shared.domain.StreamState
 import com.ogh.shared.domain.VideoSettings
 import com.ogh.shared.ui.theme.OghColors
@@ -44,6 +45,9 @@ private data class PreviewSurface(
 fun StreamPreview(
     videoSettings: VideoSettings,
     streamState: StreamState,
+    recordingState: RecordingState = RecordingState.IDLE,
+    isVideoPaused: Boolean = streamState == StreamState.PAUSED,
+    hasActiveAudio: Boolean = true,
     enabledDestinationCount: Int,
     serviceReady: Boolean,
     modifier: Modifier = Modifier,
@@ -53,16 +57,27 @@ fun StreamPreview(
         context,
         Manifest.permission.CAMERA,
     ) == PackageManager.PERMISSION_GRANTED
+    val sessionLive = streamState == StreamState.STREAMING ||
+        recordingState == RecordingState.STARTING ||
+        recordingState == RecordingState.RECORDING
 
     when {
-        streamState == StreamState.PAUSED -> PreviewMessage(
+        isVideoPaused -> PreviewMessage(
             title = "Video hidden",
-            message = "The pause image is live while the stream stays connected.",
+            message = when {
+                streamState == StreamState.PAUSED -> {
+                    "The pause image is live while the stream stays connected."
+                }
+                hasActiveAudio -> {
+                    "The pause image is being recorded while audio remains active."
+                }
+                else -> "The pause image is being recorded."
+            },
             modifier = modifier,
         )
-        !videoSettings.source.usesCamera && streamState != StreamState.STREAMING -> PreviewMessage(
+        !videoSettings.source.usesCamera && !sessionLive -> PreviewMessage(
             title = "Screen selected",
-            message = "Android will ask what to share when you tap Go Live.",
+            message = "Android will ask what to share when you tap Go Live or Record.",
             modifier = modifier,
         )
         videoSettings.source.usesCamera && !hasCameraPermission -> PreviewMessage(
@@ -73,6 +88,7 @@ fun StreamPreview(
         else -> CaptureSurface(
             videoSettings = videoSettings,
             streamState = streamState,
+            recordingState = recordingState,
             enabledDestinationCount = enabledDestinationCount,
             serviceReady = serviceReady,
             modifier = modifier,
@@ -84,6 +100,7 @@ fun StreamPreview(
 private fun CaptureSurface(
     videoSettings: VideoSettings,
     streamState: StreamState,
+    recordingState: RecordingState,
     enabledDestinationCount: Int,
     serviceReady: Boolean,
     modifier: Modifier,
@@ -139,6 +156,7 @@ private fun CaptureSurface(
         videoSettings.fps,
         videoSettings.bitrate,
         streamState,
+        recordingState,
         enabledDestinationCount,
     ) {
         val target = previewSurface ?: return@LaunchedEffect

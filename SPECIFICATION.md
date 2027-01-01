@@ -31,8 +31,9 @@ These properties define Ogh:
   service, or telemetry endpoint.
 - A session has one full-frame video source and one optional encoded audio
   track.
-- Capture and encoding happen once. RootEncoder `MultiStream` fans the encoded
-  packets out to all enabled destinations.
+- Capture and encoding happen once. `OghMultiRtmpStream` (subclassing
+  RootEncoder `StreamBase`) fans the encoded packets out to all enabled RTMP
+  destinations while sharing the same encoder with local MP4 recording.
 - A manual RTMP destination and each connected provider destination can be
   enabled or disabled independently.
 - Hiding video covers the full-frame source with a still-image filter; it does
@@ -48,9 +49,11 @@ These properties define Ogh:
 
 ### 3.1 Preview
 
-Preview is the broadcast-control screen. A fresh install with no destination
-opens Settings instead, and Preview remains unavailable until a provider or
-manual RTMP destination exists. Preview contains:
+Preview is the broadcast-control and local-recording screen. A fresh install
+with no destination opens Settings instead, so onboarding remains the first
+step, while the **Stream** tab stays reachable with zero destinations so local
+MP4 recording can run without configuring an RTMP output (**Go Live** stays
+disabled until at least one destination is enabled). Preview contains:
 
 - a full-screen surface for the selected source; screen sharing appears there
   while live and can naturally include Ogh recursively;
@@ -79,7 +82,11 @@ manual RTMP destination exists. Preview contains:
 - a gradient **Go Live** while stopped, or **Hide Video**/**Show Video** and
   **Stop** while live. **Stop** opens an **End broadcast?** confirmation whose
   **End Stream** action stops publishing and whose **Keep Streaming** action
-  dismisses it; the dialog closes on its own if the session ends first.
+  dismisses it; the dialog closes on its own if the session ends first; and
+- a **Record** / **Stop Rec** control that manages local MP4 recording
+  independently of RTMP streaming, with its own badge, monotonic `Rec` timer,
+  and status line. **Stop Rec** stays enabled even while **Go Live** is
+  `PREPARING`.
 
 Source, audio, and live controls pair a code-drawn icon with a text label.
 Controls occupy two rows when the UI is portrait and one row when the UI is
@@ -120,12 +127,15 @@ RTMP outputs and audio are not rebuilt. Switching from a camera-only session to
 Screen requests MediaProjection consent if the session does not already hold
 it. Rapid source changes are serialized and show a switching state.
 
-From `PREPARING` through `STREAMING` and `PAUSED`, the Settings action and every
-configuration screen are hidden. Only Preview and its live controls remain.
-Destination, account, metadata, encoding, and pause-image mutations are
-rejected below the UI. Source switching and audio toggles (Microphone, System
-Audio) are the only live configuration exceptions and have dedicated
-service/ViewModel paths.
+From `PREPARING` through `STREAMING` and `PAUSED` — and while local recording
+is active (`PREPARING`, `STARTING`, `RECORDING`, or `SAVING`) — the Settings
+action and every configuration screen are hidden. Only Preview and its live
+controls remain. Destination, account, metadata, encoding, pause-image, and
+recording-folder mutations are rejected below the UI. Source switching and
+audio toggles (Microphone, System Audio) are the only live configuration
+exceptions and have dedicated service/ViewModel paths. If a local recording
+started with both audio sources off (`RecordTracks.VIDEO`), enabling audio
+mid-recording is rejected with **Stop recording to enable audio**.
 
 #### Stream details and source
 
@@ -190,20 +200,27 @@ screen until a destination exists and is not reachable during a session.
 | Setting | Values/default |
 |---|---|
 | Resolution | 360p, 480p, 540p, 720p, 1080p, 1440p, 2160p; 720p default |
+| Recording max quality | Up to 360p, Up to 480p, Up to 540p, Up to 720p, Up to 1080p, Up to 1440p, Up to 2160p (4K); Up to 1080p default |
 | Frame rate | 15, 24, 25, 30, 50, 60 fps; 30 default |
 | Bitrate | 0.8, 1.5, 2.5, 4.5, 6, 8, 12, 20, 35 Mbps; 2.5 Mbps default |
 | Lock orientation | enabled by default; keeps only the app interface in portrait throughout its lifecycle |
 | Keep screen awake | enabled by default |
 | Pause image | bundled Ogh logo by default or a local document URI |
 
-Resolution, frame rate, and bitrate use compact dropdowns. High-end presets
-remain subject to the selected camera, hardware encoder, and destination; an
-unsupported preparation fails visibly without starting a partial session.
+Resolution, recording max quality, frame rate, and bitrate use compact dropdowns.
+High-end presets remain subject to the selected camera, hardware encoder, and
+destination; an unsupported preparation fails visibly without starting a
+partial session.
 
-Resolution labels use the conventional short edge. For a camera session, Ogh
-samples physical orientation when preparation begins: landscape uses the listed
-width×height, while portrait swaps it. The encoded canvas remains fixed until
-the session ends because changing H.264 geometry requires encoder preparation.
+Resolution labels use the conventional short edge and control live RTMP
+streaming without changing when **Recording max quality** changes. For a
+camera live stream, Ogh samples physical orientation when preparation begins:
+landscape uses the listed width×height, while portrait swaps it. The encoded
+canvas remains fixed until the session ends because changing H.264 geometry
+requires encoder preparation. For local recording, **Recording max
+quality** caps adaptive dimensions computed from the active window/display size
+(screen source) or supported camera outputs (camera source) and hardware H.264
+encoder capabilities without upscaling above the available source.
 
 Camera source means a full-frame camera broadcast. Ogh does not composite a
 camera over a screen capture. Camera transforms use cached physical cardinal
@@ -261,7 +278,82 @@ and remains live with the source selected before preparation. **Show Video**
 reveals the selected screen or camera without rebuilding capture or intended
 RTMP connections.
 
-### 3.6 About
+### 3.6 Local recording and Recordings archive
+
+Ogh records the single encoded H.264/AAC output (or video-only when both
+microphone and system audio are off at start) directly to an MP4 file on-device
+through `OghMultiRtmpStream` and `FdAwareRecordController`.
+Stream state and `RecordingState` (`IDLE`, `PREPARING`, `STARTING`,
+`RECORDING`, `SAVING`, `STOPPED`, `ERROR`) are tracked independently:
+
+- **Live first, then Record:** starts writing MP4 while RTMP outputs stay
+  connected. When adaptive recording dimensions (`RecordingResolutionResolver`)
+  match the active stream encoder canvas, the running encoder is reused; when
+  they differ (for example, portrait screen capture or a higher **Recording max
+  quality** than the active live stream), `ScreenCaptureService` attaches a
+  secondary H.264 `VideoEncoder` fed by the un-letterboxed single capture source
+  (`ReusableScreenSource` at natural display dimensions when unpaused and on
+  Screen, or `GlStreamInterface` multi-preview when on Camera or paused with
+  the pause slate) and shares the running `AudioEncoder` with PTS rebasing in
+  `FdAwareRecordController`.
+- **Record first, then Go Live:** starts RTMP outputs on the existing encoder,
+  sources, and MediaProjection grant (when already held) while recording
+  continues uninterrupted.
+- **Adaptive recording dimensions:** `RecordingResolutionResolver` and
+  `RecordingResolutionPlanner` select the largest H.264-supported dimensions
+  fitting **Recording max quality** that match the current Activity window or
+  display aspect ratio (for Screen) or supported `Camera2` sizes (for Camera)
+  without upscaling beyond the source. `AdaptiveCameraSource` ensures live
+  **Screen → Camera** switches on portrait or non-standard window canvases fall
+  back cleanly to the closest supported sensor resolution.
+- **Stop either independently:** stopping RTMP (or all RTMP outputs ending)
+  ends only the stream attempt while recording continues; stopping recording
+  finalizes the MP4 off the main thread while RTMP continues.
+- **Restarting RTMP during the same active recording:** after **Stop** or a
+  terminal RTMP failure while recording continues, tapping **Go Live** starts a
+  fresh set of per-attempt RTMP clients on the active encoder and cached video/
+  audio sequence headers without stopping or interrupting the local recording.
+
+Storage routing:
+
+- **Custom folder (SAF `OpenDocumentTree`, any API):** persists read+write URI
+  access (persisting the new folder durably before releasing the previous URI
+  grant, and keeping the previous setting and grant intact on save failure or
+  cancellation). Uses a direct seekable `FileDescriptor` on API 26+ when
+  supported by the provider (routing `"rw"`-only capability rejections to
+  staging without masking permission/provider errors), falling back to temporary
+  staging under `filesDir/recordings_staging` and copying to SAF on stop (trying
+  `"wt"` then `"w"`). Active staging handles (`ActiveStagingTracker`) and
+  pending publications (`PendingPublicationQueue`) are durably persisted so
+  process-interrupted recordings and temporary validation/provider failures are
+  recovered and retried without being deleted by orphan sweeps. Ogh itself never
+  uploads recordings, though a user-selected SAF folder may be backed by a
+  document provider that syncs or uploads files under its own policy.
+- **Default `Movies/Ogh` (API 29+):** creates a `MediaStore` video entry with
+  `IS_PENDING = 1`, clears to `0` after `MediaExtractor` playability checks,
+  and requires no extra storage permission. Note: after uninstall/reinstall,
+  Android restricts access to entries created by a prior install without broad
+  media permissions, so the archive lists current-install entries (or any MP4
+  in a user-selected SAF folder).
+- **Default `Movies/Ogh` (API 24–28):** requests `WRITE_EXTERNAL_STORAGE`
+  (`maxSdkVersion="28"`), reserves collision-free filenames, scans via
+  `MediaScannerConnection`, and exposes files for playback through a scoped
+  non-exported `FileProvider` (`${applicationId}.fileprovider`).
+
+Storage checks require at least 50 MB free to start (unmeasured SAF providers
+are allowed; staging checks create `recordings_staging` before probing space)
+and stop automatically below 20 MB free while recording, reporting
+**Low storage — partial recording saved** only when a playable MP4 was saved.
+Recordings confirmed empty/unplayable (`Mp4Validation.INVALID`) are discarded
+and deleted, whereas unreadable/transiently unavailable files
+(`Mp4Validation.UNAVAILABLE`) are preserved and queued for retry.
+
+The **Recordings** screen under **Settings** lists MP4 files from the active
+storage location with refresh, external playback (`ACTION_VIEW` with
+`FLAG_GRANT_READ_URI_PERMISSION`), and confirmed delete. It does not upload,
+sync, edit, or trim recordings.
+
+### 3.7 About
 
 About displays the application version, local-first/privacy summary, source and
 issue links when a repository URL was derived at build time, and the Apache
@@ -274,6 +366,7 @@ Navigation uses a clear three-section bottom navigation bar (Stream, Settings, A
 ```text
 Stream ↔ Settings ↔ About
            ├── Platforms
+           ├── Recordings
            └── Destinations
                └── Add/Edit Destination
 ```
@@ -484,6 +577,7 @@ does not stop a camera-only session when the retained projection is unused.
 | Back/front camera | `CAMERA` | `camera` |
 | Microphone | `RECORD_AUDIO` | `microphone` |
 | Playback audio on API 29+ | `RECORD_AUDIO` + MediaProjection | `mediaProjection` |
+| Default `Movies/Ogh` recording/archive on API 24–28 | `WRITE_EXTERNAL_STORAGE` (`maxSdkVersion="28"`) | none |
 | Notifications on API 33+ | `POST_NOTIFICATIONS` | none |
 
 The manifest declares Internet/network state, camera and optional camera
@@ -559,8 +653,9 @@ the user's token and no secret.
 
 - stateless Compose Multiplatform screens, navigation identifiers, the dark
   theme, provider/destination color parsing, and the gradient in-app brand mark;
-- `AppSettings`, `VideoSettings`, `AudioSettings`, `VideoSource`, and
-  `Resolution`;
+- `AppSettings`, `VideoSettings`, `AudioSettings`, `VideoSource`,
+  `Resolution`, `VideoDimensions`, `EncoderVideoCapabilities`, and
+  `RecordingResolutionPlanner`;
 - `Destination` and `DestinationType`;
 - `DestinationRepository` for observable, platform-free collection behavior;
 - `StreamEndpointPlanner` for enabled manual/provider endpoint selection;
@@ -583,6 +678,9 @@ and test boundary, not a separately shipped desktop application.
 | Manual destinations and keys | `SecureDestinationStorage`, JSON array | AES-256-GCM with Android Keystore |
 | OAuth tokens/account IDs | `TokenManager` + encrypted provider fields | AES-256-GCM with Android Keystore |
 | Custom pause image | external document provider | retained read URI only |
+| Custom recording folder | external SAF document tree | retained read+write URI only |
+| Local recordings (MP4) | SAF folder, `MediaStore` `Movies/Ogh` (API 29+), or `Movies/Ogh` (API 24–28) | never uploaded by Ogh; custom SAF providers may sync/upload |
+| Pending publication retries | private SharedPreferences (`ogh_pending_publications`) | local metadata until retried/deleted |
 | Provider ingest credentials | preparation/session memory | never persisted |
 | MediaProjection result | active process/session memory | never persisted |
 
@@ -612,6 +710,13 @@ also requests revocation.
 │       ├── kotlin/com/ogh/app/
 │       │   ├── MainActivity.kt
 │       │   ├── ScreenCaptureService.kt
+│       │   ├── OghMultiRtmpStream.kt
+│       │   ├── AdaptiveCameraSource.kt
+│       │   ├── RecordingResolutionResolver.kt
+│       │   ├── FdAwareRecordController.kt
+│       │   ├── LocalRecordingCoordinator.kt
+│       │   ├── LocalRecordingStorage.kt
+│       │   ├── LocalRecordingLibrary.kt
 │       │   ├── PauseSlateFactory.kt
 │       │   ├── data/          # Android DataStore and encrypted storage
 │       │   ├── oauth/         # auth, token storage, provider clients
@@ -749,9 +854,10 @@ public identifiers and are unrelated to release-signing secrets.
 ## 13. Current product boundaries
 
 The implemented application has no hosted backend, Ogh identity, media relay,
-recording, chat, scene graph, overlays, picture-in-picture camera composition,
-multi-camera composition, adaptive bitrate controller, automatic network
-handoff, desktop/iOS binary, or unattended restart after process death.
+cloud recording uploads, recording trimming/editing, chat, scene graph,
+overlays, picture-in-picture camera composition, multi-camera composition,
+adaptive bitrate controller, automatic network handoff, desktop/iOS binary, or
+unattended restart after process death.
 
 These are boundaries, not a roadmap. Code, models, permissions, dependencies,
 and documentation must not imply that an absent capability exists.
@@ -760,15 +866,20 @@ and documentation must not imply that an absent capability exists.
 
 A production-ready change preserves all applicable statements below:
 
-- A fresh install opens Settings and keeps Preview unavailable until a
-  destination is configured.
+- A fresh install opens Settings; the **Stream** tab stays reachable with
+  zero destinations for local recording while **Go Live** remains disabled
+  until an enabled destination exists.
+- Local MP4 recording supports both Live→Record and Record→Go Live on the
+  single capture/encoding pipeline, with independent `RecordingState` and
+  `StreamState`.
 - Manual RTMP works without Google Play Services or a provider account.
 - YouTube browser authorization can start without Google Play Services.
 - Twitch device authorization opens the provider-supplied verification page.
 - Destination CRUD validates and persists manual secrets encrypted.
 - Connected providers appear as one independently toggleable destination.
-- New installations default to screen, 720p30/2.5 Mbps, microphone and system
-  audio enabled, orientation lock, keep-awake, and the Ogh pause logo.
+- New installations default to screen, 720p30/2.5 Mbps live streaming,
+  Up to 1080p adaptive local recording, microphone and system audio enabled,
+  orientation lock, keep-awake, and the Ogh pause logo.
 - Preview source selection and Settings stream details persist in the same
   settings snapshot.
 - Preview audio selection persists, uses two control rows in portrait, and fits

@@ -55,11 +55,13 @@ internal object SettingsJsonCodec {
         put("video", JSONObject().apply {
             put("source", settings.videoSettings.source.name)
             put("resolution", settings.videoSettings.resolution.name)
+            put("recordingMaxQuality", settings.videoSettings.recordingMaxQuality.name)
             put("fps", settings.videoSettings.fps)
             put("bitrate", settings.videoSettings.bitrate)
             put("lockOrientation", settings.videoSettings.lockOrientation)
             put("keepScreenAwake", settings.videoSettings.keepScreenAwake)
             put("pauseImageUri", settings.videoSettings.pauseImageUri)
+            put("recordingFolderUri", settings.videoSettings.recordingFolderUri)
         })
         put("audio", JSONObject().apply {
             put("enableMicrophone", settings.audioSettings.enableMicrophone)
@@ -90,6 +92,10 @@ internal object SettingsJsonCodec {
                     video?.optString("resolution"),
                     defaults.videoSettings.resolution,
                 ),
+                recordingMaxQuality = enumValue(
+                    video?.optString("recordingMaxQuality"),
+                    defaults.videoSettings.recordingMaxQuality,
+                ),
                 fps = video?.optInt("fps", defaults.videoSettings.fps)
                     ?: defaults.videoSettings.fps,
                 bitrate = video?.optInt("bitrate", defaults.videoSettings.bitrate)
@@ -103,6 +109,7 @@ internal object SettingsJsonCodec {
                     defaults.videoSettings.keepScreenAwake,
                 ) ?: defaults.videoSettings.keepScreenAwake,
                 pauseImageUri = video?.nullableString("pauseImageUri"),
+                recordingFolderUri = video?.nullableString("recordingFolderUri"),
             ),
             audioSettings = AudioSettings(
                 enableMicrophone = audio?.optBoolean(

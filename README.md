@@ -64,10 +64,15 @@ https://github.com/user-attachments/assets/9e8a16a1-34c3-4eb8-af97-001fa7e13671
   stream or stream key while they travel across the network.
 - **Hide Video** without ending the broadcast or its audio: Ogh shows its logo
   or a selected local image until video is shown again.
+- Local MP4 recording on the same capture/encoding pipeline (standalone with
+  zero destinations or alongside RTMP in either Live→Record or Record→Go Live
+  order), selectable output folder (`Movies/Ogh` default or custom SAF folder),
+  and an in-app **Recordings** screen under **Settings** to browse, play, and
+  delete saved files.
 - Persistent video, audio, pause-image, and stream-metadata settings.
 - Dropdown presets from 360p through 2160p, 15–60 fps, and 0.8–35 Mbps.
 - Android Keystore encryption for OAuth tokens and manual stream keys.
-- Foreground streaming with explicit Android capture indicators.
+- Foreground streaming and recording with explicit Android capture indicators.
 
 Playback audio requires Android 10 or newer and the source app must permit
 capture. Ogh supports Android 7.0 (API 24) and newer.
@@ -95,22 +100,25 @@ public client IDs described in [OAUTH_SETUP.md](OAUTH_SETUP.md). End users do no
 provide an application client secret.
 
 1. A fresh install opens Settings. Connect YouTube or Twitch, or add a manual
-   RTMP target; Preview becomes available once a destination exists.
-2. In Settings, enter stream details and choose quality, orientation, and the
-   optional pause image.
+   RTMP target to enable **Go Live**. The **Stream** tab is also accessible
+   without destinations for local MP4 recording.
+2. In Settings, enter stream details and choose quality, orientation, the
+   optional pause image, and the recording folder (`Movies/Ogh` or a custom
+   folder). Browse saved MP4s from **Recordings**.
    Choose stream quality and whether the app interface stays in portrait.
    The orientation lock affects the interface only, not camera-frame orientation.
 3. Open Preview, choose **Screen** or **Camera**, select **Microphone** and/or
-   **System Audio**, then tap **Go Live** and grant the permissions Android
-   requests.
-4. While live, use **Screen**, **Camera**/**Flip Camera**, **Hide Video**/**Show
-   Video**, or **Stop**. Preview lists the enabled destinations above the stream
-   controls, and **Stop** asks for confirmation before ending the broadcast.
+   **System Audio**, then tap **Go Live** and/or **Record** and grant the
+   permissions Android requests.
+4. While active, use **Screen**, **Camera**/**Flip Camera**, **Hide Video**/**Show
+   Video**, **Record**/**Stop Rec**, or **Stop**. Preview lists the enabled
+   destinations above the controls while idle, and **Stop** asks for
+   confirmation before ending the broadcast.
 
-The Settings hierarchy is hidden from preparation until the session stops.
-Accounts, destinations, metadata, encoders, pre-live audio selections, and
+The Settings hierarchy is hidden from preparation until streaming and recording
+stop. Accounts, destinations, metadata, encoders, recording folder, and
 pause-image settings do not change mid-session; only the dedicated full-frame
-source controls remain available.
+source controls and permission-gated live audio toggles remain available.
 
 When Screen is live, Preview shows the captured feed normally; selecting Ogh's
 own window can therefore produce the familiar recursive screen-share view.

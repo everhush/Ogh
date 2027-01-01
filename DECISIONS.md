@@ -512,3 +512,85 @@ The default interface is deterministic regardless of the prior orientation.
 Users who disable the lock may see a portrait launch before the interface
 follows the device. Android 16 and newer can ignore orientation requests on
 large screens, so the preview must still be correct in a landscape interface.
+
+## ADR-019: Single-pipeline local MP4 recording and independent RTMP attempt lifecycle
+
+Status: accepted
+
+### Context
+
+Users need on-device MP4 recording both alongside RTMP streaming (Live→Record
+and Record→Go Live, plus Stop→Go Live and retrying Go Live after RTMP failure
+while recording continues) and standalone with zero destinations, as well as a
+local-only archive across API 24–36 without broad media permissions or a second
+capture/encoding pipeline.
+
+RootEncoder 2.7.5's `MultiStream` stores `rtmpClients` in a private constructor-
+bound list and clears stream state inside `stopStream()`, so restarting RTMP
+without rebuilding the encoder (or stopping an active recording) cannot be done
+safely with `MultiStream` directly.
+
+### Decision
+
+- Replace direct `MultiStream` use inside `ScreenCaptureService` with
+  `OghMultiRtmpStream` (subclassing RootEncoder `StreamBase`). It owns the
+  single capture, GL, H.264/AAC encoder, and `FdAwareRecordController`
+  recording pipeline while creating and attaching fresh per-attempt
+  `RtmpClient` instances (`startRtmpAttempt` / `stopRtmpAttempt`), caching
+  immutable `SPS`/`PPS`/`VPS` sequence headers and audio parameters across RTMP
+  attempts as long as the recording/pipeline remains active.
+- Route recording through `ScreenCaptureService`'s `OghMultiRtmpStream` using
+  `FdAwareRecordController` (direct seekable `FileDescriptor` on API 26+ when
+  supported, file path or `filesDir/recordings_staging` copy fallback otherwise).
+  Split storage, staging/retry coordination, and archive browsing into
+  `LocalRecordingStorage`, `LocalRecordingCoordinator`, and
+  `LocalRecordingLibrary`.
+- Track `RecordingState` independently from `StreamState`. When starting
+  recording with both audio sources off, record explicitly with
+  `RecordTracks.VIDEO` and reject enabling audio mid-recording until stopped.
+- Keep `Settings` as the fresh-install screen while allowing **Stream**
+  navigation with zero destinations so recording works without RTMP setup
+  (**Go Live** stays disabled).
+- Support both startup orders (**Live→Record** and **Record→Go Live**), stopping
+  either output while the other continues, and starting a fresh RTMP attempt
+  after **Stop** or terminal RTMP failure while recording keeps running. Mark
+  ended RTMP attempts via `OutputSessionTracker.endCurrentAttempt()` without
+  retiring the pipeline while recording runs, and preserve active recording
+  services when a subsequent **Go Live** startup fails or cancels.
+- Persist active staging files and failed SAF/MediaStore publication retries
+  (`ActiveStagingTracker` + `PendingPublicationQueue` in private
+  SharedPreferences) so process-interrupted staging recordings and temporary
+  validation/provider failures are recovered and retried rather than discarded by
+  orphan sweeps.
+- Provide a local-only **Recordings** screen under **Settings** backed by the
+  selected SAF tree (read+write persistable grant persisted before releasing the
+  prior grant), `MediaStore` `Movies/Ogh` on API 29+ (no extra permissions;
+  shows current-install entries after reinstall), or legacy `Movies/Ogh` on
+  API 24–28 (`WRITE_EXTERNAL_STORAGE` `maxSdkVersion="28"` and scoped
+  `FileProvider` for safe playback).
+- Compute adaptive dimensions for recording at preparation time via
+  `RecordingResolutionPlanner` and `RecordingResolutionResolver` (bounded by
+  **Recording max quality**, current Activity window or display bounds for
+  Screen, supported `Camera2` sizes for Camera, and hardware `video/avc`
+  `VideoCapabilities`, without upscaling), and wrap `Camera2Source` in
+  `AdaptiveCameraSource` so live **Screen → Camera** switches on portrait or
+  non-standard window canvases remain supported. Do not pass separate
+  `recordWidth`/`recordHeight` into `StreamBase.prepareVideo`, which rejects
+  differing aspect ratios and spins up a second `videoEncoderRecord`. Instead,
+  when **Live → Record** resolves dimensions differing from the active stream
+  canvas, `ReusableScreenSource` captures the single `VirtualDisplay` at natural
+  display dimensions and renders to both the stream texture and a secondary
+  H.264 `VideoEncoder` surface (or `GlStreamInterface.addMultiPreviewSurface` for
+  camera sources and the Hide Video pause slate), while `FdAwareRecordController`
+  gates primary video frames and rebases shared-audio and secondary-video PTS
+  without mutating RTMP buffers.
+
+### Consequences
+
+Single-capture efficiency is preserved across concurrent stream + record
+sessions and **Stop → Go Live** / retry cycles during an active recording, no
+broad media permissions (`READ_MEDIA_VIDEO`, `MANAGE_EXTERNAL_STORAGE`) are
+added, recordings adapt to phone, tablet, and desktop window sizes in both
+startup orders without altering live-stream resolution, and interrupted or
+temporarily unpublishable recordings recover cleanly on next startup or
+foreground retry without losing data or blocking capture.

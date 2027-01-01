@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.ogh.shared.domain.Destination
 import com.ogh.shared.domain.LatencyMode
 import com.ogh.shared.domain.PrivacyStatus
+import com.ogh.shared.domain.RecordingResolutionPlanner
 import com.ogh.shared.domain.Resolution
 import com.ogh.shared.domain.StreamMetadata
 import com.ogh.shared.domain.StreamingProvider
@@ -84,6 +85,9 @@ fun SettingsScreen(
     onAddDestination: () -> Unit,
     onNavigateAccounts: () -> Unit,
     onConnectProvider: (StreamingProvider) -> Unit,
+    onChooseRecordingFolder: () -> Unit = {},
+    onUseDefaultRecordingFolder: () -> Unit = {},
+    onNavigateRecordings: () -> Unit = {},
 ) {
     val hasDestinations = destinations.isNotEmpty()
     val enabledDestinations = destinations.count(Destination::enabled)
@@ -135,6 +139,7 @@ fun SettingsScreen(
                 } else {
                     onAddDestination
                 },
+                onNavigateRecordings = onNavigateRecordings,
             )
 
             SettingsSection(title = "Video") {
@@ -160,12 +165,46 @@ fun SettingsScreen(
                 )
                 ToggleSetting(
                     label = "Keep Screen Awake",
-                    description = "Prevent the display from sleeping during a stream",
+                    description = "Prevent the display from sleeping while streaming or recording",
                     checked = videoSettings.keepScreenAwake,
                     onChanged = {
                         onVideoSettingsChanged(videoSettings.copy(keepScreenAwake = it))
                     },
                 )
+                HorizontalDivider(color = OghColors.Outline)
+                RecordingQualitySetting(
+                    current = videoSettings.recordingMaxQuality,
+                    onChanged = {
+                        onVideoSettingsChanged(videoSettings.copy(recordingMaxQuality = it))
+                    },
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Recording folder", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = if (videoSettings.recordingFolderUri == null) {
+                            "Movies/Ogh (default)"
+                        } else {
+                            "Custom local folder"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = onChooseRecordingFolder) {
+                            Text("Choose Folder")
+                        }
+                        if (videoSettings.recordingFolderUri != null) {
+                            TextButton(onClick = onUseDefaultRecordingFolder) {
+                                Text("Use Default")
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Ogh never uploads recordings; custom folders depend on the selected provider.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = OghColors.OnSurfaceMuted,
+                    )
+                }
                 HorizontalDivider(color = OghColors.Outline)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Pause image", style = MaterialTheme.typography.bodyMedium)
@@ -315,6 +354,7 @@ private fun NavigationCard(
     enabledDestinationCount: Int,
     onNavigateAccounts: () -> Unit,
     onNavigateDestinations: () -> Unit,
+    onNavigateRecordings: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -335,6 +375,12 @@ private fun NavigationCard(
                 else -> "$enabledDestinationCount enabled of $destinationCount"
             },
             onClick = onNavigateDestinations,
+        )
+        HorizontalDivider(Modifier.padding(horizontal = 16.dp), 0.5.dp, OghColors.Outline)
+        SettingsNavigationRow(
+            label = "Recordings",
+            subtitle = "Browse saved local MP4 files",
+            onClick = onNavigateRecordings,
         )
     }
 }
@@ -387,6 +433,24 @@ private fun ResolutionSetting(current: Resolution, onChanged: (Resolution) -> Un
         optionLabel = Resolution::label,
         onSelected = onChanged,
     )
+}
+
+@Composable
+private fun RecordingQualitySetting(current: Resolution, onChanged: (Resolution) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        PresetDropdown(
+            label = "Recording Max Quality",
+            selected = current,
+            options = Resolution.entries,
+            optionLabel = RecordingResolutionPlanner::formatQualityCapLabel,
+            onSelected = onChanged,
+        )
+        Text(
+            text = "Adapts to your device screen or window size without upscaling.",
+            style = MaterialTheme.typography.bodySmall,
+            color = OghColors.OnSurfaceMuted,
+        )
+    }
 }
 
 @Composable

@@ -23,4 +23,10 @@ class SettingsPresetsTest {
         assertEquals("1.5 Mbps", formatVideoBitrate(1_500_000))
         assertEquals("35 Mbps", formatVideoBitrate(35_000_000))
     }
+
+    @Test
+    fun recordingQualityLabels_useUpToPrefixAcrossAllPresets() {
+        assertEquals("Up to 720p", com.ogh.shared.domain.RecordingResolutionPlanner.formatQualityCapLabel(Resolution.HD_720))
+        assertEquals("Up to 1080p", com.ogh.shared.domain.RecordingResolutionPlanner.formatQualityCapLabel(Resolution.FHD_1080))
+    }
 }
