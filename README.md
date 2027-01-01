@@ -1,9 +1,8 @@
 # Ogh
 
-Ogh is a local-first Android broadcasting app. It captures a screen or camera,
-combines the selected audio, encodes once, and publishes to one or more enabled
-RTMP destinations. It has no ads, analytics, watermarks, Ogh account, hosted
-media relay, or embedded client secret.
+Stream your Android screen or camera to YouTube, Twitch and multiple RTMP destinations simultaneously, without ads, watermarks or an intermediary streaming service.
+
+Ogh combines selected audio and encodes once for all enabled destinations. It has no analytics, Ogh account or embedded client secret.
 
 Ogh is meant to work without Google Play Services: manual RTMP is fully local,
 YouTube authorization uses the system browser with PKCE, and Twitch uses its
