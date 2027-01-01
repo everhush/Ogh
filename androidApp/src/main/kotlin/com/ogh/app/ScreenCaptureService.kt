@@ -166,13 +166,32 @@ class ScreenCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.i(TAG, "Service started")
-        startForegroundNotification(
-            usesMediaProjection = intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true,
-            usesCamera = intent?.getBooleanExtra(EXTRA_USES_CAMERA, false) == true,
-            usesMicrophone = intent?.getBooleanExtra(EXTRA_USES_MICROPHONE, false) == true,
-        )
+        runCatching {
+            startForegroundNotification(
+                usesMediaProjection = intent?.getBooleanExtra(EXTRA_USES_MEDIA_PROJECTION, false) == true,
+                usesCamera = intent?.getBooleanExtra(EXTRA_USES_CAMERA, false) == true,
+                usesMicrophone = intent?.getBooleanExtra(EXTRA_USES_MICROPHONE, false) == true,
+            )
+        }.onFailure { error ->
+            Log.e(TAG, "Failed to promote service to foreground on start", error)
+            handleForegroundStartFailure(error)
+        }
         // A MediaProjection grant cannot be recreated after process death.
         return START_NOT_STICKY
+    }
+
+    @Synchronized
+    private fun handleForegroundStartFailure(error: Throwable) {
+        if (sessionPrepared || (::multiStream.isInitialized && multiStream.isStreaming)) {
+            val callback = connectionCallback
+            finishSession()
+            callback?.onConnectionFailed(
+                error.message?.takeIf(String::isNotBlank)
+                    ?: "Failed to promote streaming service",
+            )
+        } else {
+            stopSelf()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -372,24 +391,24 @@ class ScreenCaptureService : Service() {
             return false
         }
 
-        startForegroundNotification(
-            usesMediaProjection = needsProjection,
-            usesCamera = selectedVideoSource.usesCamera,
-            usesMicrophone = micEnabled,
-        )
         if (multiStream.isStreaming) stopStream()
         closeScreenSource()
         clearMediaProjection()
-        val projection = if (needsProjection) {
-            mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
-                ?: run {
-                    Log.e(TAG, "Failed to obtain MediaProjection")
-                    return false
-                }
-        } else null
-        installMediaProjection(projection)
-
         return try {
+            startForegroundNotification(
+                usesMediaProjection = needsProjection,
+                usesCamera = selectedVideoSource.usesCamera,
+                usesMicrophone = micEnabled,
+            )
+            val projection = if (needsProjection) {
+                mediaProjectionManager.getMediaProjection(resultCode!!, data!!)
+                    ?: run {
+                        Log.e(TAG, "Failed to obtain MediaProjection")
+                        return false
+                    }
+            } else null
+            installMediaProjection(projection)
+
             if (!canReusePreview) {
                 clearPreview()
                 multiStream.changeVideoSource(createVideoSource(selectedVideoSource, projection))
